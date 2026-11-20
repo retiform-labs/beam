@@ -1173,7 +1173,6 @@ cargo test
 ## Maintainers
 
 - **Guan** — development
-- **David Newman** — maintenance
 
 ---
 
