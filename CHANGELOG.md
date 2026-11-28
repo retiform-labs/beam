@@ -18,6 +18,19 @@ than by reasoning about its source: `tests/sea_cross_impl_parity.rs` signs
 and verifies in both directions and fails if the two implementations ever
 disagree.
 
+#### Fixed — futures are now `Send`
+
+- **`User::trust`, `User::grant` and `User::secret` held a `std::sync::RwLock`
+  read guard across at least one `.await`.** A std guard is not `Send`, so all
+  three futures were non-`Send` — which means they could not be driven from
+  `tokio::spawn`, `join!` across a task boundary, or any executor that requires
+  `Send`. The defect was hidden file-wide by
+  `#![allow(clippy::await_holding_lock)]`, whose own comment read *"Refactor in
+  SEA review pass"*. Each site now clones the `KeyPair` out of a scoped guard and
+  drops it before the first await, matching what `recall` already did; the
+  file-level allow is gone, so clippy polices this class again. No behaviour
+  change.
+
 #### Fixed — cryptographic parity
 
 - **Signature hash depth.** BEAM signed the raw message; Gun.js signs
