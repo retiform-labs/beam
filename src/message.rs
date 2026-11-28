@@ -836,17 +836,71 @@ impl Message {
         node_id: &str,
         node_data: &serde_json::Map<String, JsonValue>,
     ) -> Result<(), &'static str> {
-        // If the `_` metadata or `>` timestamps are absent or not an
-        // object, there are no signed values to verify. Gun.js tolerates
-        // missing metadata in relay messages.
+        // A NODE WITH NO `_`/`>` IS REJECTED IN EVERY NON-PUBLIC SPACE.
+        //
+        // This used to `return Ok(())` — "there are no signed values to
+        // verify" — justified by a comment claiming *"Gun.js tolerates missing
+        // metadata in relay messages."* **That claim was false**, and it was
+        // the last hole in this path.
+        //
+        // Read from `gun.js` (v0.2020.1241, the vendored copy) at the graph
+        // layer that runs BEFORE SEA ever sees a put:
+        //
+        //     :335  if(!(tmp = node._)){ err = ERR+cut(soul)+"no meta." } else
+        //     :337  if(!(states = tmp['>'])){ err = ERR+cut(soul)+"no state." }
+        //     :350  if(u === state){ err = ERR+cut(key)+"on"+cut(soul)+"no state."; break }
+        //
+        // Gun errors the WHOLE MESSAGE on a missing `_`, errors it again on a
+        // missing `>`, and errors per-key when a child has no state of its own.
+        // It does not tolerate any of it.
+        //
+        // Why the permissive early return was a real bypass and not just a
+        // leniency: absent metadata made `verify_sig` return `Ok(())`, which
+        // left `is_public_space = false` (so the `allow_public_space` arm could
+        // never fire) while nothing was verified. The unsigned child was then
+        // inserted at `updated_at: 0.0`, passed `ham_filter` (`cached None =>
+        // not stale`), and `memory_storage` inserted it (`None => true`).
+        // MEASURED end-to-end: both `{"put":{"~abc.def":{"evil":"x"}}}` and
+        // `{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{}},"evil":"x"}}}` were
+        // ACCEPTED by `Message::try_from(..., allow_public_space=false)`.
+        //
+        // Damage was bounded to CREATE-ONLY: the 0.0 state cannot overwrite an
+        // existing child (`LwwOutcome::Keep` on `Ordering::Less`). It could
+        // still forge any child key that did not yet exist in a victim's graph,
+        // which is exactly what the ACL exists to prevent.
+        //
+        // ⚠️ Every existing fixture in this file carried `_` and `>`, which is
+        // why the hole was invisible: `grep -c '"put": {"[^"]*": {"[^_]'` found
+        // zero. A test for the metadata-less shape is now present.
         let timestamps = match node_data
             .get("_")
             .and_then(|m| m.get(">"))
             .and_then(|t| t.as_object())
         {
             Some(t) => t,
-            None => return Ok(()),
+            None => return Err("missing `_`/`>` node metadata in non-public space"),
         };
+
+        // THE OTHER DIRECTION, and it is a separate defect from the one above:
+        // a child present in the node but ABSENT from `>`.
+        //
+        // The verification loop below walks `timestamps`, so a child that was
+        // never given a state is never visited by it — while `from_put_obj`
+        // inserts every non-`_` child regardless, defaulting it to `0.0`. Gun
+        // refuses this per-key (`:350`, `u === state` => "no state."), so the
+        // two implementations disagreed about a frame that carries a genuine
+        // signature for one child and an unstated sibling beside it.
+        //
+        // Fail closed here rather than at the insertion site so the rejection
+        // is attributable to verification and not to value conversion.
+        for child_key in node_data.keys() {
+            if child_key == "_" {
+                continue;
+            }
+            if !timestamps.contains_key(child_key) {
+                return Err("child absent from `>` state map in non-public space");
+            }
+        }
 
         // The graph owner's claimed key, derived exactly as gun derives it
         // (`SEA.opt.pub` -> `claimed_pubkey`), computed ONCE per node.
@@ -2626,6 +2680,84 @@ mod tests {
             "a bare pub child is only accepted in the soul `~<pub>` itself; \
              in any other signed soul it must be a full envelope"
         );
+    }
+
+    // ─── METADATA IS MANDATORY IN NON-PUBLIC SPACE ────────────────────────
+    //
+    // These three close the last hole on the verification path, and they were
+    // written because NO FIXTURE IN THIS FILE OMITTED `_`/`>` — the shape that
+    // bypassed everything was the one shape nobody had typed.
+    //
+    // Gun's authority, `gun.js` v0.2020.1241 at the graph layer that runs
+    // before SEA sees the put:
+    //     :335  if(!(tmp = node._)){ err = ...+"no meta." }
+    //     :337  if(!(states = tmp['>'])){ err = ...+"no state." }
+    //     :350  if(u === state){ err = ...+"no state."; break }
+    // It errors the whole message, then errors per-child. It tolerates neither.
+
+    /// A node with no `_` at all must not reach storage in signed space.
+    ///
+    /// Before the fix this returned `Ok(())` from `verify_sig`, leaving
+    /// `is_public_space = false` so the `allow_public_space` arm could not
+    /// fire, while nothing had been verified. The child was then inserted at
+    /// `updated_at: 0.0`. Create-only, but a forged child key is a forged
+    /// child key.
+    #[test]
+    fn node_without_metadata_is_rejected_in_signed_space() {
+        let msg = r##"{"put": {"~abc.def": {"evil": "plain-unsigned"}}, "#": "nometa01"}"##;
+        for aps in [true, false] {
+            assert!(
+                Message::try_from(msg, Addr::noop(), aps).is_err(),
+                "a signed-space node with no `_` must be rejected \
+                 (allow_public_space={aps})"
+            );
+        }
+    }
+
+    /// `_` present but `>` empty: the same hole one level down.
+    ///
+    /// The verification loop walks `>`, so an empty state map visits zero
+    /// children while `from_put_obj` inserts every non-`_` child regardless.
+    #[test]
+    fn node_with_empty_state_map_is_rejected_in_signed_space() {
+        let msg = r##"{"put": {"~abc.def": {"_": {"#": "~abc.def", ">": {}}, "evil": "plain-unsigned"}}, "#": "emptymeta01"}"##;
+        for aps in [true, false] {
+            assert!(
+                Message::try_from(msg, Addr::noop(), aps).is_err(),
+                "a signed-space node whose child has no state must be rejected \
+                 (allow_public_space={aps})"
+            );
+        }
+    }
+
+    /// A sibling that IS named in `>` must still be rejected when an unstated
+    /// child rides beside it. This is the mixed frame: one legitimately
+    /// signed child, one forged neighbour.
+    ///
+    /// Distinct from the two above because `timestamps` is non-empty here, so
+    /// neither metadata check fires — only the per-child sweep catches it.
+    #[test]
+    fn unstated_sibling_beside_a_stated_child_is_rejected() {
+        let msg = r##"{"put": {"~abc.def": {"_": {"#": "~abc.def", ">": {"legit": 1700000000000}}, "legit": "x", "evil": "forged"}}, "#": "mixedsib01"}"##;
+        assert!(
+            Message::try_from(msg, Addr::noop(), false).is_err(),
+            "a child absent from `>` must be rejected even when a sibling is \
+             present there — gun: `no state.`"
+        );
+    }
+
+    /// THE OTHER DIRECTION — public space must be UNCHANGED.
+    ///
+    /// The three tests above are only correct if they did not make BEAM
+    /// stricter than Gun everywhere. Gun's `check.any` runs for a soul that
+    /// claims no pubkey, and it imposes no metadata requirement. Without this
+    /// control, a blanket rejection would pass all three and break every
+    /// legitimate public write.
+    #[test]
+    fn metadata_less_public_write_is_still_accepted() {
+        let msg = r##"{"put": {"plain/soul": {"foo": "bar"}}, "#": "pubspace01"}"##;
+        Message::try_from(msg, Addr::noop(), true)
+            .expect("a public-space write with no metadata must still be accepted");
     }
 
 }
