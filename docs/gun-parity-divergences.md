@@ -719,3 +719,86 @@ Everything below was verified **this session** against the named artifact. Nothi
 9. **Whether a BEAM-emitted `+`/`*` blob placed on the wire is accepted by a real Gun receiver** — untested. BEAM now **reads** both fields (`src/message.rs:777-782`) and **emits** neither; `certify()` mints a cert but nothing injects it into an outbound blob.
 10. **The performance cost of a P-256 verification per cert-bearing put** is unmeasured, and this document does not measure it.
 11. **`tests/panic/` (18 scenarios) was not read this session**; its SEA coverage is unknown.
+
+---
+
+### §8.15 ⚠️ READ THIS BEFORE TRUSTING ANY LINE NUMBER IN THIS DOCUMENT — TWO GUN VERSIONS ARE CITED
+
+**Measured 2026-11-28.** Two Gun checkouts exist on this box and **this document cites both without marking which line numbers came from which**:
+
+| path | version | what it is for | line numbering |
+|---|---|---|---|
+| `tests/wire-live/node_modules/gun` | **v0.2020.1241** | **every runtime measurement** | — |
+| `/home/guan/src/gun-js` | **v0.2020.1239** | source reading at rest | **1239's numbering** |
+
+Citation census over `src/` + `docs/`: **22 occurrences of `1241`, 5 of `1239`.** The `1241` set is concentrated in the SEA crypto/envelope comments (`message.rs:573,598,846,975,993,2425,2666,2691`; `sea/b64.rs:14,128`; `sea/encrypt.rs:17,358`; `sea/work.rs:118,163,197`). The `1239` set is `router.rs:1351` (HAM mirror) and `sea/lex.rs:195`.
+
+**⇒ A line number in this document is a coordinate in a particular checkout, and which checkout is not stated at the citation site.** Thirty-four versions apart is small; `sea/index.js` line drift has already been observed within this arc (§8.14 records `:111-114` → actual `:112-118`). **When a line number matters, re-grep it in the checkout you are about to act on, and say which one you used.**
+
+⚠️ **This is a documentation hazard, not a code defect, and it is recorded rather than fixed because fixing it means re-deriving every citation against one pinned version — a task worth doing deliberately, not as a side effect of another lap.**
+
+### §8.14 ⚠️ `~@` ALIAS WIRE FORMAT — **BEAM-TO-GUN ALIAS INTEROP IS BROKEN, AND IT IS REACHABLE**
+
+**Severity raised 2026-11-28 on a corrected reachability measurement.** An earlier note in this register, and in the memory bank, recorded `User::create`/`User::auth` as having *"46 call sites, ALL in `src/sea/mod.rs` (the test module) — zero production callers."* **That was wrong.** `src/sea/user.rs:297` is `pub fn user(&mut self) -> UserBuilder<'_>` on `Node`, and `UserBuilder::create` / `UserBuilder::auth` (`:303`, `:309`) are both `pub`. `lib.rs:44-45` exposes `pub mod sea` and `pub use node::{..., Node}`; `sea/mod.rs:15` is `pub mod user`. **Any downstream consumer of `beamdb` can call `db.user().create(alias, pass)` and write an alias today.** Measured split: **2 production call sites** (`src/sea/user.rs:305`, `:310`), 44 test/doc.
+
+**Two structural divergences, not one.** An earlier record named only the value shape; the soul shape differs too:
+
+| | soul | child key | value |
+|---|---|---|---|
+| **Gun** (`sea/create.js:74`) | `~@<alias>` | `~<pub>` | `{'#': '~<pub>'}` — a **link** |
+| **BEAM** (`src/sea/user.rs:52-56`) | `~@` | `<alias>` | `{"pub","epub","auth","salt"}` — a **JSON text blob** |
+
+**Consequence: every alias BEAM writes is refused by every Gun peer.** `sea/index.js:83-87`:
+
+```js
+check.alias = function(eve, msg, val, key, soul, at, no){
+  if(!val){ return no("Data must exist!") }
+  if('~@'+key === link_is(val)){ return eve.to.next(msg) }
+  no("Alias not same!");
+};
+```
+
+`link_is` returns a string only when `valid(d)` yields one (`:204`); a JSON text blob is falsy ⇒ `"Alias not same!"`. **The inverse direction is equally broken:** a BEAM `User::auth` reads `BeamValue::Text` (`:79`) where Gun wrote a link object.
+
+**Why it is NOT fixed in this pass, stated as a scope decision rather than a deferral:** the fix is a coupled three-part feature, not a guard. It needs (a) a Gun-shaped WRITER, (b) a reader that accepts both shapes, and (c) an inbound gate — **and `Node::put` does not sign** (`src/node.rs:1039` builds `Put::new(updated_nodes, None, my_addr)`), so publishing a Gun-shaped alias needs a signed-put path that does not exist in this tree. **Closing only the inbound gate would make BEAM refuse to relay its own aliases: it would break BEAM↔BEAM, which works today.** A partial fix is strictly worse than the documented divergence, so the divergence stays documented and the feature is scoped separately.
+
+**Reachability from the WIRE: none.** `grep -rn "encode_path" src/message.rs src/router.rs src/adapters/` → zero. The alias path is reached only through the public API, never through an incoming put.
+
+### §8.13 ⚠️ A STRING ENCODING AN OBJECT WAS ACCEPTED UNVERIFIED IN SIGNED SPACE — **FIXED 2026-11-28**
+
+**The fourth half of the same bypass class as §8.12**, and the one every earlier pass walked past. Fixed in the same day as §8.12, one value shape over.
+
+**The defect.** The old-format branch of `verify_sig`:
+
+```rust
+// OLD FORMAT: {: signed_data, ~: signature}
+// If the value doesn't have old-format fields, skip it —
+// it's not a signed envelope, just relay data.
+if !signature_obj.contains_key(":") && !signature_obj.contains_key("~") {
+    continue;
+}
+```
+
+**The comment is true in public space and false here.** Everything in that loop is a child that `>` claims was written in a signed soul. A `continue` means *accept without verifying*.
+
+**The shape that survives every guard above it.** A child value which:
+
+1. **is a string** — so `value.as_str()` succeeds;
+2. **parses as JSON** — so `serde_json::from_str` succeeds;
+3. **is an object** — so `json.as_object()` succeeds;
+4. **carries neither `{m,s}` nor `{: ,~}`** — so both format arms are false and execution reaches the `continue`.
+
+```json
+{"put":{"~<owner>":{"_":{"#":"~<owner>",">":{"k":1000}},
+                    "k":"{\"pwned\":true,\"admin\":true}"}}}
+```
+
+**MEASURED, not reasoned.** Two probe tests asserted `.is_err()`; **both FAILED — `Message::try_from` returned `Ok`.** The probes were removed after serving their purpose; the permanent tests are their descendants.
+
+**Gun rejects this shape** — ⚠️ **DERIVED BY READING, not executed.** `SEA.pack` (`sea/index.js:220-229`) finds no `~` in the parsed metadata and calls `cb(d)` with the raw put; `SEA.verify` (`sea/verify.js:9-33`) then hashes `json.m` (undefined) and throws, surfacing as `no("Unverified data.")` at `sea/index.js:176`. **The BEAM side WAS measured; Gun's side was not run.**
+
+**Why every earlier fix missed it.** The fail-closed block directly above enumerates what was measured as closed — plain string, link `{#:…}`, number, key != `pub`, unparseable, not-an-object. **It reads as a complete account of the class and is a complete account of six MEMBERS of it.** A class is never exhausted by an enumeration of its members; that is the durable lesson, not the bug.
+
+**Fix:** the `continue` became a `return Err("signed-space value parsed as an object with no envelope fields (neither {m,s} nor {: ,~})")`.
+
+**Tests:** `string_encoded_object_in_signed_space_is_rejected` (the literal fixture) · `attacker_controlled_string_object_is_rejected` (arbitrary payload — the rejection is on the SHAPE, not the content) · **`genuine_signed_envelope_is_still_accepted` (the positive control — without it a reject-every-string patch would pass both).**
