@@ -180,6 +180,49 @@ fn forge_signature(s: &str) -> String {
     chars.into_iter().collect()
 }
 
+/// Decode base64 in whichever alphabet it happens to be, for test-side
+/// manipulation of envelope fields.
+///
+/// ⚠️ Deliberately NOT `BASE64_STANDARD.decode`: tests that mutate or re-encode
+/// an envelope must be able to read the bytes regardless of the alphabet the
+/// code under test currently emits, or their failure mode becomes "my helper
+/// could not parse the string" instead of the property they exist to check.
+/// Measured 2026-11-28 — F4 and F5 went red under the url-safe falsifier for
+/// exactly that reason, which is a test defect, not the code's.
+fn decode_any(s: &str) -> Vec<u8> {
+    use base64::prelude::*;
+    BASE64_STANDARD
+        .decode(s)
+        .or_else(|_| BASE64_URL_SAFE_NO_PAD.decode(s))
+        .or_else(|_| BASE64_URL_SAFE.decode(s))
+        .unwrap_or_else(|e| panic!("test helper could not decode {s:?}: {e}"))
+}
+
+/// Assert every envelope field is standard-alphabet base64.
+///
+/// This is the DETERMINISTIC half of the interop claim. Relying on gun's
+/// decrypt failing is not enough: a url-safe string that happens to contain no
+/// `-` or `_` decodes identically under both alphabets, so a short random
+/// envelope can pass by luck. Measured 2026-11-28 — F3 passed under the
+/// url-safe falsifier for precisely that reason.
+fn assert_standard_base64(envelope: &Value, ctx: &str) {
+    for field in ["ct", "iv", "s"] {
+        let v = envelope[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("{ctx}: {field} is not a string: {envelope}"));
+        assert!(
+            !v.contains('-') && !v.contains('_'),
+            "{ctx}: {field} = {v:?} uses the URL-safe alphabet -- gun's atob \
+             decoder cannot read this"
+        );
+        assert!(
+            v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='),
+            "{ctx}: {field} = {v:?} is not standard base64"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Direction A -- BEAM signs, gun.js verifies
 // ---------------------------------------------------------------------------
@@ -734,16 +777,9 @@ async fn direction_f1_beam_encrypts_gun_decrypts() {
     let payload = json!({"interop": "encryption", "n": 1234, "nested": {"a": [1, 2]}});
     let envelope = encrypt(&payload, &pair, None).await.expect("BEAM encrypt");
 
-    // Pin the alphabet claim on the Rust side first, so a future regression is
-    // a named failure here rather than a mysterious gun-side `undefined`.
-    for field in ["ct", "iv", "s"] {
-        let v = envelope[field].as_str().expect("field is a string");
-        assert!(
-            !v.contains('-') && !v.contains('_'),
-            "BEAM emitted a URL-safe character in {field} = {v:?} -- \
-             gun's base64 decoder cannot read this"
-        );
-    }
+    // Pin the alphabet claim DETERMINISTICALLY first, so the failure names the
+    // cause instead of surfacing as a gun-side `undefined`.
+    assert_standard_base64(&envelope, "Direction F1");
 
     let out = run_probe(&json!({
         "op": "decrypt",
@@ -873,6 +909,9 @@ async fn direction_f3_shared_secret_interops_both_ways() {
     let beam_env = encrypt(&payload, &bob, Some(&a_epub))
         .await
         .expect("BEAM shared encrypt");
+    // Deterministic alphabet assertion; see `assert_standard_base64`'s note on
+    // why gun's decrypt alone is not sufficient evidence here.
+    assert_standard_base64(&beam_env, "Direction F3");
     let out = run_probe(&json!({
         "op": "decrypt", "key": gun_dh, "envelope": beam_env,
     }));
@@ -904,9 +943,7 @@ async fn direction_f4_old_url_safe_envelope_still_decrypts() {
     // Re-encode every field into the alphabet BEAM used to emit.
     let mut legacy = env.clone();
     for field in ["ct", "iv", "s"] {
-        let raw = BASE64_STANDARD
-            .decode(env[field].as_str().unwrap())
-            .expect("decode standard");
+        let raw = decode_any(env[field].as_str().unwrap());
         legacy[field] = json!(BASE64_URL_SAFE_NO_PAD.encode(&raw));
     }
     assert_ne!(legacy["ct"], env["ct"], "fixture is INERT: re-encoding changed nothing");
@@ -948,8 +985,10 @@ async fn direction_f5_tampered_envelope_rejected_by_both() {
     }));
     assert_eq!(control["ok"], json!(true), "control failed: gun rejects a genuine BEAM envelope");
 
+    assert_standard_base64(&env, "Direction F5 control");
+
     // Flip one byte of the ciphertext body (not the tag).
-    let raw = BASE64_STANDARD.decode(env["ct"].as_str().unwrap()).unwrap();
+    let raw = decode_any(env["ct"].as_str().unwrap());
     let mut bad = raw.clone();
     bad[0] ^= 0xFF;
     let mut tampered = env.clone();
