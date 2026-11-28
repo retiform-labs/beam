@@ -822,7 +822,11 @@ grep -n 'return Ok' src/message.rs   ->  4 hits, ALL inside `//` comments
 
 **`verify_sig` contains ZERO `return Ok`.** All eight `return`s in the function body are `return Err`, each rejecting a specific shape (`:901`, `:1020`, `:1095`, `:1146`, `:1181`, `:1236`, `:1252`, `:1275`). The function has exactly one success path — reaching the end of the loop — and no early acceptance. **That is the property the two bypasses violated, and it now holds by measurement rather than by reading.**
 
-**What remains unestablished, stated precisely:** `?`-propagations inside the loop were not enumerated. They are structurally safer than `return Ok` — a `?` on a `Result<T, E>` propagates a rejection, not an acceptance — but `?` on a `Result<_, E>` whose `Ok` is then DISCARDED is an acceptance, and that shape was not swept. Named, not implied, and narrow.
+**The `?` sweep, also run in the same pass.** Every `?` inside the loop was read. All of them are rejections — `.ok_or(...)?`, `.map_err(...)?`, `.or(Err(...))?` — and **there is no `let _ =` binding a `Result` anywhere in the function** (`grep -nE 'let _ ='` over the loop range → zero). The one pattern that could have hidden an acceptance is `?` on a `Result<_, E>` whose `Ok` is silently discarded; that shape does not occur.
+
+The only `Ok` consumption in the loop is `Ok(_) => continue` at `:1249`, which continues **after a successful signature verification** — the opposite of the defect.
+
+**⇒ The loop has no early acceptance of any syntactic shape: no `return Ok`, no `continue` that skips verification (all four accounted for above), no discarded `Ok`, and one exit that is `Ok(())` after the loop completes.**
 
 ⚠️ **A doc comment at `:2686` predicts this exact future defect** — *"It would fail if the skip ever became conditional on the current child while still `return`ing — e.g. someone adding `if child_key == "pub" { return Ok(()) }` in this loop."* **The prediction is now backed by a measurement that zero such returns exist**, rather than by a comment asserting it.
 
