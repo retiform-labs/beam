@@ -899,14 +899,28 @@ node refuses them. BEAM's interop gap with Gun is therefore *upstream* of signat
 (`sea/index.js:137`, `msg.put[':'] = {':': …, '~': data.s}`) converts before transmitting, and the frame
 was **executed, not read** — the earlier source read of that line is now confirmed by observation.
 
-`<CONTROL>` Same day, same relay, four payload shapes through `putRaw` + a fresh-peer read-back:
+`<CONTROL>` **Re-measured 2026-11-28 15:58 ET with a DISCRIMINATING design** — every probe writes to a
+**freshly-minted soul**, and read-backs go through a **separate peer connected only over the relay**. The
+first version of this table was non-discriminating: several cells recorded a value that was *already
+present*, so "accepted" and "silently dropped" were indistinguishable. Those cells are replaced below.
 
-| payload shape | accepted at its own key | accepted after **transplant to a different key / soul** | wire error |
+| # | payload | stored at a fresh location | wire error |
 |---|---|---|---|
-| Gun's own writer output, old-format `{':','~'}` | **YES** | **NO** — `err: "Unverified data."` | rejects |
-| new-format `{m,s}`, **scalar** `m` | **YES** | **YES** (both other-key and other-soul) | none |
-| new-format `{m,s}`, **object** `m` (**BEAM's** grant/secret shape) | **NO** | n/a — refused on arrival | `err: "Unverified data."` |
-| old-format, **state forced to `9e15`** | n/a | a subsequent legitimate write **still won** | none |
+| T1 | old-format `{':','~'}`, replayed as-is | **NO** | `"Unverified data."` |
+| T2 | old-format, same value, different key | **NO** | `"Unverified data."` |
+| T3 | old-format, `>` forced to `9e15` | **NO** | **NONE** |
+| T4a | `{m,s}` scalar `m` | **YES** | none |
+| T4b | same `{m,s}` blob, different key | **YES** | none |
+| T4c | same `{m,s}` blob, different owner-soul path | **YES** | none |
+| T5 | same `{m,s}` blob, at `~<pub>` root | **YES** | none |
+| T6 | control: unsigned plaintext | **NO** | `"Unverified data."` |
+| T7 | control: blob signed by a different keypair | **NO** | `"Unverified data."` |
+
+**Both controls refuse ⇒ the instrument discriminates.** And the **closing control** that makes T1/T2
+mean *"relocation refused"* rather than *"invalid value"*: the genuine old-format frame replayed at its
+**exact original location is ACCEPTED with no error** (`C1`), while the same frame replayed there with
+`>` advanced by 1000 ms is **REFUSED** with `"Unverified data."` (`C2`) — which also proves `>` is among
+the signed bytes.
 
 **What this means for the report, stated at its measured size and no larger.**
 
@@ -916,21 +930,29 @@ was **executed, not read** — the earlier source read of that line is now confi
 2. **`{m,s}` is a format BEAM invented, not one Gun produces.** BEAM's fifth bypass was reachable
    *because* BEAM chose a shape whose signature covers only `m`. **The defect is real, and it is BEAM's.**
 3. **⚠️ The residual Gun-side observation, labelled as observation.** A hostile peer writing raw frames CAN
-   plant a scalar-`m` `{m,s}` value at any location and the relay **accepts and stores it** (the `nfA`/`nfB`/
-   `nfC` rows above). Exploiting that requires a victim to have signed a *scalar* payload and the attacker to
+   plant a scalar-`m` `{m,s}` value at any location and the relay **accepts and stores it** (T4a–T5 above).
+   Exploiting that requires a victim to have signed a *scalar* payload and the attacker to
    have seen the blob; Gun's own writer emits old-format, so such a blob does not arise from ordinary Gun
-   use. **Whether Gun re-propagates an accepted `{m,s}` to other peers was NOT measured this lap** — until
-   it is, do **not** characterise this as a Gun relay vulnerability.
-4. **The `9e15` LWW-hijack is DEFERRED by Gun, not prevented — and BEAM does not defer it.** A forced
-   future state was followed by a legitimate write that won *immediately*, which is the measured
-   confirmation of Gun's HAM deferral (`gun.js:369-372`: `if(state > now){ setTimeout(ham, min(state-now,
-   2147483647)); return }`). **The hostile write is not discarded — it is scheduled**, and `9e15` fires in
-   about 24.86 days. So the correct statement is **timing**, not existence: Gun delays the hijack, BEAM
-   applies it at once because nothing bounds `>` in BEAM. **A reader must not take “the legitimate write
-   won” as “Gun is safe” — it is “Gun is slow”.**
-   ⚠️ This distinction is the difference between a real finding and a false all-clear, and it is exactly
-   the class of over-claim this document exists to prevent. Measured this lap: the win was immediate; the
-   scheduled fire was not waited out.
+   use. **MEASURED 2026-11-28 16:12 ET — Gun DOES re-propagate it.** Two idle Gun clients subscribed to a soul
+   that did not yet exist; a third party then wrote a scalar-`m` `{m,s}` blob to it over a raw WebSocket.
+   **Both idle clients received the token without requesting it**, and the write drew no error. So an
+   accepted `{m,s}` is stored, served to readers, **and pushed to already-connected peers** — it is
+   relay-mediated, not a local-acceptance curiosity.
+4. **The `9e15` LWW-hijack: Gun NEVER STORES such a write — and BEAM applies it at once.** ⚠️ **Corrected
+   2026-11-28: the earlier text here said "Gun is slow" and gave a 24.86-day fire time. BOTH WERE WRONG.**
+   `gun.js:369-372` defers by `MD` and **re-invokes `ham` on expiry with `state` still `> now`**, so it
+   defers again: one hop is `MD / 86400000` ≈ 24.85 days, and the total is `9e15 / 2147483647` ≈ **4.19
+   million hops ≈ 285,000 years** — 24.86 days was ONE HOP presented as the total, and a maintainer checks
+   that against their own constant in one line.
+   **And the `return;` at `:372` exits `ham` BEFORE the `root.on('put', …)` emit at `:382`**, which is what
+   `lib/store.js:14` listens to. The frame is therefore **never stored at all** — it survives only as a
+   pending `setTimeout` closure, re-armed each hop, and is lost on process restart.
+   **Measured (T3):** a `9e15` write at a fresh soul produced **no error and no stored value** — neither
+   persisted nor propagated, and silently so. **⇒ THE ACCURATE DIVERGENCE IS IN OPPOSITE DIRECTIONS from
+   where this document first placed it: Gun silently NEVER APPLIES the write; BEAM applies it immediately
+   because nothing bounds `>` in BEAM.** The BEAM-side defect is unchanged and real; the Gun-side
+   characterisation ("slow") was wrong and is retracted. ⚠️ **Do not read this as "Gun reports an error" —
+   it does not. A silent non-store is its own observation.**
 
 **Why Gun never reaches the `{m,s}` path at all — measured, and it is structural.**
 `SEA.encrypt('…', pair, null, {raw:true})` returns **`{ct, iv, s}`** — there is **no `m` key**. The default
