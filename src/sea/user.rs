@@ -658,6 +658,108 @@ mod tests {
     use super::*;
     use crate::sea::{generate_pair, sign_value};
 
+    /// A newly created user must be able to authenticate with the same
+    /// passphrase. This is the plain create -> auth round trip under the
+    /// gun-correct derivation.
+    #[tokio::test]
+    async fn create_then_auth_roundtrips() {
+        let mut node = crate::Node::new();
+        let created = User::create("alice_rt", "passA", &mut node).await.unwrap();
+        let expected_pub = created.pub_key();
+
+        let authed = User::auth("alice_rt", "passA", &mut node).await.unwrap();
+        assert_eq!(authed.pub_key(), expected_pub);
+        assert!(authed.alias().is_some());
+    }
+
+    /// Wrong passphrase must fail, and must fail as `AuthFailed` rather than
+    /// leaking whether the alias exists.
+    #[tokio::test]
+    async fn auth_rejects_wrong_passphrase() {
+        let mut node = crate::Node::new();
+        User::create("alice_bad", "passA", &mut node).await.unwrap();
+        let err = User::auth("alice_bad", "wrongpass", &mut node)
+            .await
+            .expect_err("wrong passphrase must not authenticate");
+        assert!(matches!(err, SeaError::AuthFailed), "got {err:?}");
+    }
+
+    /// REGRESSION — the paired legacy fallback.
+    ///
+    /// Records written before 2026-11-28 differ from current ones in TWO
+    /// independent ways, and they must be undone together:
+    ///
+    ///   * the proof string was url-safe unpadded (now standard padded), and
+    ///   * the salt reached PBKDF2 as raw bytes (gun crosses Latin-1 -> UTF-8).
+    ///
+    /// Mixing one new half with one old half yields a third, wrong key, so a
+    /// test that only flips the alphabet would pass against a broken pairing.
+    /// This fixture builds a genuinely old record and requires it to open.
+    #[tokio::test]
+    async fn legacy_auth_record_still_authenticates() {
+        use crate::sea::WorkOptions;
+        use crate::sea::work::work_bytes_legacy;
+
+        // A salt with high bytes, chosen so the two derivations provably
+        // differ (see the measured vector in work.rs).
+        let salt: [u8; 9] = [0x00, 0x7f, 0x80, 0xff, 0x41, 0x42, 0x43, 0x44, 0x45];
+        let alias = "alice_legacy";
+        let pass = "passL";
+
+        let pair = crate::sea::generate_pair().await.unwrap();
+        let auth_data = json!({
+            "pub": pair.pub_key,
+            "priv": pair.priv_key,
+            "epub": pair.epub_key,
+            "epriv": pair.epriv_key,
+        });
+
+        // --- reproduce the OLD writer exactly ---
+        let proof_input = format!("{}{}", alias, pass);
+        let legacy_raw = work_bytes_legacy(
+            proof_input.as_bytes(),
+            &salt,
+            WorkOptions::default(),
+        )
+        .await
+        .unwrap();
+        let legacy_proof = super::encode_proof_legacy(&legacy_raw);
+        let old_auth = super::encrypt_pass(&auth_data, &legacy_proof)
+            .await
+            .unwrap();
+
+        // Sanity: the new derivation must NOT produce this same proof, or the
+        // fixture would be unable to distinguish the pairing.
+        let new_proof = crate::sea::work::work(
+            proof_input.as_bytes(),
+            Some(&salt),
+            WorkOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            new_proof, legacy_proof,
+            "fixture cannot distinguish the derivations; pick a salt with high bytes"
+        );
+
+        let mut node = crate::Node::new();
+        let payload = json!({
+            "pub": pair.pub_key,
+            "epub": pair.epub_key,
+            "auth": old_auth,
+            "salt": BASE64_STANDARD.encode(salt),
+        });
+        let mut n = node.get("~@").get(alias);
+        let _ = n.put(BeamValue::Text(payload.to_string())).await;
+
+        // --- the assertion: the paired fallback opens it ---
+        let authed = User::auth(alias, pass, &mut node)
+            .await
+            .expect("a pre-fix record must still authenticate");
+        assert_eq!(authed.pub_key(), pair.pub_key);
+        assert_eq!(authed.pair().priv_key, pair.priv_key);
+    }
+
     /// Read the raw text stored at `~{owner}/grant/{path_key}/{leaf}`.
     async fn read_grant(
         node: &mut Node,

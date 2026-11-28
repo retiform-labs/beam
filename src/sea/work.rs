@@ -59,6 +59,9 @@ use std::sync::Arc;
 /// Returns [`SeaError::Crypto`] on task join failure or internal error.
 /// Derive the raw key material without choosing an alphabet.
 ///
+/// ⚠️ Re-exported from `super::work`; [`WorkOptions`] lives in [`super`] and
+/// must be imported from `crate::sea::WorkOptions`.
+///
 /// Split out so a caller that must accept *both* encodings — see
 /// [`crate::sea::user::User::auth`] — can derive once and encode twice rather
 /// than paying PBKDF2's 100 000 iterations twice.
