@@ -266,25 +266,38 @@ impl PersyStorage {
                 };
                 if record.node_id == *node_id {
                     for (k, v) in record.children {
-                        // LWW: keep newer updated_at, prefer existing if equal
-                        match existing_children.get(&k) {
-                            Some(existing) if existing.updated_at >= v.updated_at => {}
-                            _ => {
-                                existing_children.insert(k, v);
-                            }
+                        // Shared tie-break - newer timestamp wins; on an equal
+                        // timestamp the lexicographically greater wire encoding
+                        // wins (Gun.js's HAM rule). See crate::lww.
+                        //
+                        // This site merges several PERSISTED records for the
+                        // same node_id before the incoming put is applied, so
+                        // it must use the same rule as every other merge or the
+                        // re-read state depends on scan order.
+                        let replace = match existing_children.get(&k) {
+                            Some(existing) => crate::lww::should_replace(existing, &v),
+                            None => true,
+                        };
+                        if replace {
+                            existing_children.insert(k, v);
                         }
                     }
                     stale_ids.push(id);
                 }
             }
 
-            // Merge new children (new wins per child unless existing is newer).
+            // Merge incoming children over the persisted state using the
+            // shared tie-break. Historically this site preferred the EXISTING
+            // value on an equal timestamp - the only adapter that did, and the
+            // inverse of everywhere else. That was a bug, not a preference: it
+            // made the final state depend on arrival order.
             for (k, v) in update_data {
-                match existing_children.get(k) {
-                    Some(existing) if existing.updated_at >= v.updated_at => {}
-                    _ => {
-                        existing_children.insert(k.clone(), v.clone());
-                    }
+                let replace = match existing_children.get(k) {
+                    Some(existing) => crate::lww::should_replace(existing, v),
+                    None => true,
+                };
+                if replace {
+                    existing_children.insert(k.clone(), v.clone());
                 }
             }
 
@@ -662,6 +675,135 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 0, "fresh db has no records");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ── LWW on the equal-timestamp path ──────────────────────────────────
+    //
+    // No persy test asserted the equal case before this one, and persy was
+    // the ONE adapter that resolved a tie the opposite way to everybody else
+    // (prefer existing). These two tests pin the fix from both directions.
+
+    /// Reads back the single persisted child under `node`/`key`.
+    fn read_child(storage: &PersyStorage, node: &str, key: &str) -> Option<NodeData> {
+        let segment_id = storage.db.solve_segment_id(BEAM_NODES).unwrap();
+        for (_id, bytes) in storage.db.scan(segment_id).unwrap() {
+            let record: NodeRecord = postcard::from_bytes(&bytes).unwrap();
+            if record.node_id == node {
+                if let Some(c) = record.children.get(key) {
+                    return Some(c.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn put_single(node: &str, key: &str, child: NodeData, tag: &str) -> Put {
+        let mut children = BTreeMap::default();
+        children.insert(key.to_string(), child);
+        let mut nodes = BTreeMap::default();
+        nodes.insert(node.to_string(), children);
+        Put::new(nodes, Some(tag.to_string()), Addr::noop())
+    }
+
+    /// Equal timestamps, incoming value lexicographically GREATER ⇒ the
+    /// incoming value must win. Under the old persy rule (prefer existing on
+    /// `>=`) this test FAILS — that is exactly the regression it guards.
+    #[test]
+    fn equal_timestamp_incoming_greater_replaces() {
+        let path = fresh_path("lww_tie_greater");
+        let storage = PersyStorage::new_with_path(&path);
+
+        storage
+            .handle_put_internal(put_single("n1", "x", make_node_data("a", 5.0), "p1"))
+            .unwrap();
+        storage
+            .handle_put_internal(put_single("n1", "x", make_node_data("b", 5.0), "p2"))
+            .unwrap();
+
+        let got = read_child(&storage, "n1", "x").expect("child must exist");
+        assert_eq!(
+            got.value,
+            Value::Text("b".to_string()),
+            "lexicographically greater incoming value must win the tie"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Equal timestamps, incoming value SMALLER ⇒ the existing value stands.
+    /// (This direction happened to be right under the old rule too; it is
+    /// pinned so a future flip cannot pass unnoticed.)
+    #[test]
+    fn equal_timestamp_incoming_smaller_keeps() {
+        let path = fresh_path("lww_tie_smaller");
+        let storage = PersyStorage::new_with_path(&path);
+
+        storage
+            .handle_put_internal(put_single("n1", "x", make_node_data("b", 5.0), "p1"))
+            .unwrap();
+        storage
+            .handle_put_internal(put_single("n1", "x", make_node_data("a", 5.0), "p2"))
+            .unwrap();
+
+        let got = read_child(&storage, "n1", "x").expect("child must exist");
+        assert_eq!(got.value, Value::Text("b".to_string()));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The convergence property on the real persistent store: same two puts,
+    /// both arrival orders, identical final state.
+    #[test]
+    fn equal_timestamp_ties_converge_across_arrival_orders() {
+        let path_f = fresh_path("lww_conv_f");
+        let forward = PersyStorage::new_with_path(&path_f);
+        forward
+            .handle_put_internal(put_single("n1", "x", make_node_data("a", 9.0), "p1"))
+            .unwrap();
+        forward
+            .handle_put_internal(put_single("n1", "x", make_node_data("b", 9.0), "p2"))
+            .unwrap();
+        let f = read_child(&forward, "n1", "x").map(|n| n.value);
+
+        let path_r = fresh_path("lww_conv_r");
+        let reverse = PersyStorage::new_with_path(&path_r);
+        reverse
+            .handle_put_internal(put_single("n1", "x", make_node_data("b", 9.0), "p1"))
+            .unwrap();
+        reverse
+            .handle_put_internal(put_single("n1", "x", make_node_data("a", 9.0), "p2"))
+            .unwrap();
+        let r = read_child(&reverse, "n1", "x").map(|n| n.value);
+
+        assert_eq!(f, r, "persy must converge regardless of arrival order");
+        assert_eq!(f, Some(Value::Text("b".to_string())));
+
+        let _ = std::fs::remove_file(&path_f);
+        let _ = std::fs::remove_file(&path_r);
+    }
+
+    /// `_`-prefixed control souls must not reach the segment.
+    #[test]
+    fn underscore_control_nodes_are_not_persisted() {
+        let path = fresh_path("ctrl");
+        let storage = PersyStorage::new_with_path(&path);
+        storage
+            .handle_put_internal(put_single("_ack", "x", make_node_data("v", 1.0), "p1"))
+            .unwrap();
+        storage
+            .handle_put_internal(put_single("real", "x", make_node_data("v", 1.0), "p2"))
+            .unwrap();
+
+        assert!(
+            read_child(&storage, "_ack", "x").is_none(),
+            "the _ack sentinel must not be persisted as a graph node"
+        );
+        assert!(
+            read_child(&storage, "real", "x").is_some(),
+            "ordinary user nodes must still be persisted"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
