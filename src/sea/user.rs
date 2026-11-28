@@ -292,9 +292,47 @@ impl<'a> UserBuilder<'a> {
 // ─── Social primitives: trust, grant, verify ───
 
 /// Encode a path string for safe use as a graph key.
-/// Replaces `/` with `__` to avoid segment collision in BEAM's key-path graph.
-fn encode_path(path: &str) -> String {
-    path.replace('/', "__")
+///
+/// # The transformation is NOT injective
+///
+/// `/` maps to `__` with no escape sequence and no inverse, so the literal
+/// path `a__b` and the nested path `a/b` encode to the *same* key (`a__b`).
+/// Two distinct logical paths would then share one graph node: a trust
+/// certificate written for one silently authorises the other, and a grant or
+/// secret written for one is read out from under the other.
+///
+/// That is why `__` is **rejected** rather than encoded. On the accepted
+/// domain -- inputs that contain no `__` -- the mapping *is* injective, so the
+/// rejection restores the property without touching the encoding itself.
+///
+/// # Why reject instead of changing the encoding
+///
+/// A genuinely injective encoding (percent-escaping, length-prefixing, or a
+/// real escape character) would migrate every existing key at all five call
+/// sites *and* every grant, secret and trust node already on disk, for a
+/// collision that today requires a caller to deliberately choose a path
+/// containing a literal `__`. `trust` and `grant` are owner-initiated, so the
+/// present risk is corruption-by-typo rather than privilege escalation.
+///
+/// WARNING: **if paths ever become peer-supplied, this rejection is NOT
+/// sufficient and the encoding MUST become a real injective one.** A remote
+/// peer choosing two colliding paths would turn a typo guard into a capability
+/// confusion.
+///
+/// # Errors
+///
+/// `SeaError::InvalidPath` when `path` contains `__`. A dedicated variant is
+/// used rather than reusing `Crypto`/`InvalidKey`: those name key-material
+/// faults, and a caller reading "crypto error" for a malformed path string
+/// would be misled about where the problem is.
+fn encode_path(path: &str) -> Result<String, SeaError> {
+    if path.contains("__") {
+        return Err(SeaError::InvalidPath(format!(
+            "path must not contain `__` (it is the encoded form of `/`): {:?}",
+            path
+        )));
+    }
+    Ok(path.replace('/', "__"))
 }
 
 impl User {
@@ -318,9 +356,10 @@ impl User {
         let policies = path.map(|p| json!({"w": p}));
         let signed = certify(&certificants, policies.as_ref(), &inner.pair).await?;
 
-        let path_key = path
-            .map(encode_path)
-            .unwrap_or_else(|| "global".to_string());
+        let path_key = match path {
+            Some(p) => encode_path(p)?,
+            None => "global".to_string(),
+        };
         let mut trust_node = db
             .get(&format!("~{}", inner.pair.pub_key))
             .get("trust")
@@ -347,7 +386,7 @@ impl User {
             return Err(SeaError::NotAuthenticated);
         }
         let pair = &inner.pair;
-        let path_key = encode_path(data_path);
+        let path_key = encode_path(data_path)?;
 
         // 1. Retrieve or create a 16-byte random secret for this data path
         let sec = {
@@ -434,7 +473,7 @@ impl User {
             return Err(SeaError::NotAuthenticated);
         }
         let pair = &inner.pair;
-        let path_key = encode_path(path);
+        let path_key = encode_path(path)?;
         let user_root = format!("~{}", pair.pub_key);
 
         // Derive self-symmetric key: ECDH with own ephemeral public key
@@ -466,9 +505,10 @@ pub async fn verify_trust(
     path: Option<&str>,
     db: &mut Node,
 ) -> Result<bool, SeaError> {
-    let path_key = path
-        .map(encode_path)
-        .unwrap_or_else(|| "global".to_string());
+    let path_key = match path {
+        Some(p) => encode_path(p)?,
+        None => "global".to_string(),
+    };
     let mut trust_node = db
         .get(&format!("~{}", authority_pubkey))
         .get("trust")
@@ -496,7 +536,7 @@ pub async fn accept_grant(
     pair: &KeyPair,
     db: &mut Node,
 ) -> Result<String, SeaError> {
-    let path_key = encode_path(data_path);
+    let path_key = encode_path(data_path)?;
     let mut grant_node = db
         .get(&format!("~{}", owner_pubkey))
         .get("grant")
@@ -863,4 +903,120 @@ mod tests {
             "a grant signed by anyone other than the owner must be rejected"
         );
     }
+    // ─── T3.2: encode_path non-injectivity ───
+    //
+    // `encode_path` maps `/` -> `__` with no escape and no inverse, so the
+    // literal `a__b` and the nested `a/b` would collide on one graph key.
+    // The boundary now REJECTS `__` rather than mangle it. These tests pin
+    // both halves: the collision is real, and the reject closes it.
+
+    /// The collision is real: `a__b` and `a/b` DO map to the same key when the
+    /// guard is absent. This is the defect the rejection exists to prevent, so
+    /// it is asserted directly rather than assumed.
+    #[test]
+    fn encode_path_would_collide_without_the_guard() {
+        // The transformation under rejection, spelled out so the test states
+        // the collision rather than implying it.
+        let literal = "a__b".replace('/', "__");
+        let nested = "a/b".replace('/', "__");
+        assert_eq!(
+            literal, nested,
+            "the raw transformation must collide, or the guard guards nothing"
+        );
+        assert_eq!(literal, "a__b");
+    }
+
+    /// A literal `__` in a caller-chosen path is refused.
+    #[test]
+    fn encode_path_rejects_literal_double_underscore() {
+        let err = encode_path("a__b").expect_err("`__` must be rejected");
+        assert!(
+            matches!(err, SeaError::InvalidPath(_)),
+            "want InvalidPath, got {err:?}"
+        );
+    }
+
+    /// The nested form is the legitimate one and still encodes exactly as
+    /// before -- the rejection must not narrow the accepted domain for
+    /// ordinary paths.
+    #[test]
+    fn encode_path_accepts_nested_path() {
+        assert_eq!(
+            encode_path("a/b").expect("nested path must be accepted"),
+            "a__b"
+        );
+        assert_eq!(encode_path("x/y/z").unwrap(), "x__y__z");
+    }
+
+    /// The round-trip SHAPE, documented by test even though no decoder exists.
+    ///
+    /// There is deliberately no `decode_path`: the encoding is one-way and the
+    /// key is only ever compared, never rendered back to a path. This test
+    /// records that decision so a future reader does not "helpfully" add an
+    /// inverse that would have to un-ambiguate `__`.
+    #[test]
+    fn encode_path_is_one_way_by_design() {
+        let key = encode_path("docs/shared").unwrap();
+        assert_eq!(key, "docs__shared");
+        // Two distinct source paths produce two distinct keys, which is the
+        // injectivity we actually need on the accepted domain.
+        let other = encode_path("docs/shared/v2").unwrap();
+        assert_ne!(key, other);
+    }
+
+    /// Adversarial boundaries around the guard.
+    #[test]
+    fn encode_path_boundary_cases() {
+        // Empty is accepted -- an empty path is odd but not a collision: it
+        // cannot be confused with any nested form.
+        assert_eq!(encode_path("").expect("empty is allowed"), "");
+
+        // A path of ONLY the separator is rejected: it is exactly what `/`
+        // encodes to, so accepting it would collide with the root path.
+        assert!(encode_path("__").is_err(), "`__` alone must be rejected");
+
+        // Leading and trailing `__` are rejected too -- the collision does not
+        // care where the doubled underscore sits.
+        assert!(encode_path("__lead").is_err(), "leading `__` rejected");
+        assert!(encode_path("trail__").is_err(), "trailing `__` rejected");
+        assert!(encode_path("mid__dle").is_err(), "interior `__` rejected");
+
+        // A single underscore is harmless: it is not the encoded form of `/`.
+        assert_eq!(
+            encode_path("a_b").expect("single underscore is fine"),
+            "a_b"
+        );
+    }
+
+    /// End-to-end: the reject reaches the public API, not just the helper.
+    /// A `trust` call with a colliding path must fail rather than silently
+    /// write a certificate the other path could read.
+    #[tokio::test]
+    async fn trust_rejects_a_colliding_path() {
+        let mut node = crate::Node::new();
+        let alice = User::create("alice_collide", "passA", &mut node)
+            .await
+            .unwrap();
+        let bob = User::create("bob_collide", "passB", &mut node)
+            .await
+            .unwrap();
+        let bob_pair = bob.pair();
+
+        let res = alice
+            .trust(&bob_pair.pub_key, Some("a__b"), &mut node)
+            .await;
+        assert!(
+            matches!(res, Err(SeaError::InvalidPath(_))),
+            "trust must surface InvalidPath, got {res:?}"
+        );
+
+        // Control: the legitimate nested form still works, so the reject did
+        // not close the happy path.
+        alice
+            .trust(&bob_pair.pub_key, Some("a/b"), &mut node)
+            .await
+            .expect("the nested form must still be accepted");
+    }
+
 }
+

@@ -86,6 +86,12 @@ pub enum SeaError {
     AuthFailed,
     NotAuthenticated,
     SessionStorage(String),
+    /// A graph path is malformed for use as a key.
+    ///
+    /// Distinct from [`SeaError::Crypto`] and [`SeaError::InvalidKey`], which
+    /// name key-material faults: a caller seeing "crypto error" for a bad path
+    /// string would look in the wrong place.
+    InvalidPath(String),
 }
 
 impl fmt::Display for SeaError {
@@ -100,6 +106,7 @@ impl fmt::Display for SeaError {
             SeaError::AuthFailed => write!(f, "wrong user or password"),
             SeaError::NotAuthenticated => write!(f, "not authenticated"),
             SeaError::SessionStorage(s) => write!(f, "session storage error: {}", s),
+            SeaError::InvalidPath(s) => write!(f, "invalid path: {}", s),
         }
     }
 }
