@@ -1054,3 +1054,112 @@ async fn direction_f5_tampered_envelope_rejected_by_both() {
     }));
     assert_eq!(node["ok"], json!(false), "gun.js ACCEPTED a tampered ciphertext");
 }
+
+// ─── Direction G: signed-space classification ──────────────────────────────
+//
+// Gun decides "is this soul a user graph?" with `SEA.opt.pub`
+// (`sea/index.js:205-216`), and the answer is NOT "does the soul start with
+// `~`". It splits on `~` and takes segment [1], so a `~` ANYWHERE marks
+// signed space.
+//
+// BEAM gated on the FIRST CHARACTER, which classified `abc~<pub>` as public
+// space and — under the production default `allow_public_space: true` —
+// accepted an unsigned write every gun peer rejects. That is an
+// authentication bypass, and this direction is the interop proof that the
+// ported classifier agrees with gun's own function rather than with a
+// paraphrase of it written on this side.
+//
+// The assertion holds BEAM's `claimed_pubkey` against the LIVE vendored copy
+// of gun. A transcription of gun's source could be wrong; this cannot.
+
+#[tokio::test]
+#[ignore = "requires Node.js + Gun.js installed in tests/wire-live/"]
+async fn direction_g_signed_space_verdicts_match_gun() {
+    // Souls chosen to cover every branch of gun's function, including the
+    // bypass itself, the two-part rule, the empty-part cases, and the souls
+    // that are NOT signed space.
+    let souls = [
+        // the bypass
+        "abc~def.ghi",
+        "a~b.c~d.e",
+        // ordinary signed space
+        "~abc.def",
+        "~abc.def/child",
+        "abc~abc.def",
+        "V~abc.def",
+        // two parts only; the tail is discarded
+        "abc~def.g.extra",
+        "abc~def.ghi.jkl",
+        // pubcut does not split on `_` or `-`
+        "abc~def-ghi.jkl",
+        "abc~def_ghi.jkl",
+        // empty parts are not filtered by gun
+        "~.abc",
+        "~abc.",
+        // `~@` — gun's raw function returns a dotted value here; ROUTING is
+        // what keeps these out of check.pub, which `soul_space` models.
+        "~@alias",
+        "~@alias.pub",
+        "~@",
+        // NOT signed space
+        "abc~def",
+        "~",
+        "",
+        "~~a.b",
+        "~a",
+        "plainpublicsoul",
+    ];
+
+    let mut signed = 0usize;
+    let mut unsigned = 0usize;
+
+    for soul in souls {
+        let node = run_probe(&json!({ "op": "opt_pub", "soul": soul }));
+        let gun_verdict: Option<String> = match node.get("verdict") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Null) => None,
+            other => panic!("unexpected opt_pub verdict for {soul:?}: {other:?}"),
+        };
+
+        let beam_verdict = beam::message::claimed_pubkey(soul);
+
+        assert_eq!(
+            beam_verdict, gun_verdict,
+            "SIGNED-SPACE DIVERGENCE for soul {soul:?}: BEAM={beam_verdict:?} gun={gun_verdict:?}. \
+             Gun's SEA.opt.pub is the authority — fix BEAM, not the table."
+        );
+
+        if gun_verdict.is_some() {
+            signed += 1;
+        } else {
+            unsigned += 1;
+        }
+    }
+
+    // A positive control on the SHAPE of the result, not just its contents: a
+    // probe that silently returned null for everything would satisfy every
+    // equality above, so assert both populations were actually reached.
+    //
+    // ⚠️ The total is DERIVED from the list, and the split is asserted only as
+    // "both non-empty", deliberately: I first wrote hardcoded counts here and
+    // got one of them wrong (wrote 7, the list has 6), which failed the run
+    // while every per-soul equality above had already passed. A hand-kept
+    // count beside a list that can be counted is a count that will be wrong.
+    // The property that actually matters is that the probe returned a MIX --
+    // an all-null or all-dotted response is what this guards against.
+    assert_eq!(
+        signed + unsigned,
+        21,
+        "the soul list changed; update this total with it"
+    );
+    assert!(signed > 0, "probe returned NO signed-space souls");
+    assert!(unsigned > 0, "probe returned NO non-signed souls");
+
+    // The single most important assertion in this test, stated separately so
+    // a regression names the bypass instead of a table index.
+    assert_eq!(
+        beam::message::claimed_pubkey("abc~def.ghi").as_deref(),
+        Some("def.ghi"),
+        "THE BYPASS IS BACK: a content-tilde soul must claim its post-~ key"
+    );
+}

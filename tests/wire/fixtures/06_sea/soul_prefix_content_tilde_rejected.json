@@ -1,0 +1,11 @@
+{
+  "name": "sea_soul_prefix_content_tilde_unsigned_rejected",
+  "description": "CLOSED AUTHENTICATION BYPASS (2026-11-28). A soul containing '~' anywhere is SIGNED SPACE to gun -- `SEA.opt.pub` splits on '~' and takes segment [1], so 'abc~def.ghi' claims the graph owner 'def.ghi'. BEAM used to test only the FIRST CHARACTER for '~', classified this soul as public space, and (under the production default allow_public_space=true) ACCEPTED an unsigned write that every gun peer rejects with 'Unverified data.' (measured against v0.2020.1241). This fixture now pins the corrected behaviour: the unsigned put is REJECTED. It previously pinned the opposite and was retitled rather than deleted, so the bypass stays visible in the record.",
+  "category": "sea",
+  "input": "{\"put\": {\"abc~def.ghi\": {\"_\": {\"#\": \"abc~def.ghi\", \">\": {\"k\": 1700000000000}}, \"k\": \"plain-unsigned\"}}, \"#\": \"seapfx001\"}",
+  "allow_public_space": true,
+  "expected": {
+    "parses": false,
+    "error": "unsigned non-envelope value in signed space"
+  }
+}

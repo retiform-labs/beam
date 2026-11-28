@@ -194,6 +194,25 @@ try {
       out = { ok: r !== undefined && r !== null, raw: r === undefined ? null : r };
       break;
     }
+    case 'opt_pub': {
+      // gun's OWN signed-space classifier, called literally. Returns either
+      // the claimed pubkey (signed space) or null (not signed space).
+      //
+      // This is the op that makes tests/sea_cross_impl_parity.rs an
+      // INTEROP assertion rather than a transcription: BEAM's
+      // `claimed_pubkey` must equal this function's output for every soul,
+      // including the content-tilde bypass case.
+      //
+      // ⚠️ It answers "what key does this soul claim", NOT "which gate runs".
+      // gun ROUTES `~@` before ever calling this (sea/index.js:51-56), so a
+      // `~@alias` soul reaches check.alias/check.pubs, not check.pub. The
+      // Rust side models that split in `soul_space`; this op deliberately
+      // exposes the raw function so the two can be compared where they are
+      // actually comparable.
+      const v = Gun.SEA.opt.pub(req.soul);
+      out = { verdict: (v === undefined || v === null) ? null : v };
+      break;
+    }
     case 'certifies': {
       // Evaluate GUN'S OWN membership expression over a certificate payload.
       //

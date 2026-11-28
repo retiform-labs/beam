@@ -2329,4 +2329,191 @@ mod tests {
         );
     }
 
+    // ─── Signed-space classification vs. gun's `SEA.opt.pub` ──────────────
+    //
+    // Every row of `claimed_pubkey`'s table below was MEASURED by running
+    // gun v0.2020.1241's `SEA.opt.pub` on the same string, not reasoned
+    // about. The measurement script and its raw output are recorded in the
+    // arc drawer; `tests/sea_cross_impl_parity.rs::soul_prefix_verdicts_match_gun`
+    // re-proves the agreement against the live vendored copy, which is the
+    // assertion that actually holds this table honest.
+
+    use super::{claimed_pubkey, soul_space, SoulSpace};
+
+    /// `claimed_pubkey` must return exactly what gun's `SEA.opt.pub` returns.
+    ///
+    /// Each expectation is the verbatim result printed by the Node probe.
+    #[test]
+    fn claimed_pubkey_matches_gun_opt_pub() {
+        // (soul, gun's actual return value)
+        let table: &[(&str, Option<&str>)] = &[
+            // ── The bypass itself ──
+            ("abc~def.ghi", Some("def.ghi")),
+            ("a~b.c~d.e", Some("b.c")),
+            // ── Ordinary signed space ──
+            ("~abc.def", Some("abc.def")),
+            ("~abc.def/child", Some("abc.def")),
+            ("abc~abc.def", Some("abc.def")),
+            ("V~abc.def", Some("abc.def")),
+            // ── Two parts only; the tail is discarded ──
+            ("abc~def.g.extra", Some("def.g")),
+            ("abc~def.ghi.jkl", Some("def.ghi")),
+            // ── pubcut does not split on `_` or `-` ──
+            ("abc~def-ghi.jkl", Some("def-ghi.jkl")),
+            ("abc~def_ghi.jkl", Some("def_ghi.jkl")),
+            // ── Empty parts are NOT filtered (gun does not filter them) ──
+            ("~.abc", Some(".abc")),
+            ("~abc.", Some("abc.")),
+            // ── `~@` reaches this function in gun and returns a dotted,
+            //    NOT none. Gun never asks it, because routing happens first
+            //    (`soul_space` does the routing). Recorded so the port's
+            //    fidelity is auditable and the dead `@` guard is explained.
+            ("~@alias", Some(".alias")),
+            ("~@alias.pub", Some(".alias")),
+            ("~@", Some(".")),
+            // ── NOT signed space ──
+            ("abc~def", None),      // only ONE part after the ~
+            ("~", None),            // segment [1] is absent
+            ("", None),             // empty soul
+            ("~~a.b", None),        // segment [1] is "~a.b" -> still one part
+            ("~a", None),           // one part, no dot
+            ("plainpublicsoul", None),
+            ("a", None),
+        ];
+        for (soul, want) in table {
+            assert_eq!(
+                claimed_pubkey(soul).as_deref(),
+                *want,
+                "claimed_pubkey({soul:?}) must match gun's SEA.opt.pub"
+            );
+        }
+    }
+
+    /// Gun's DISPATCH order, which is what the gate actually uses.
+    ///
+    /// `claimed_pubkey` alone is NOT the classifier: gun checks `~@` routing
+    /// before it ever calls `SEA.opt.pub`, so `~@alias` is an alias node and
+    /// not signed space for the signature gate — even though `SEA.opt.pub`
+    /// would happily return `".alias"` for it.
+    #[test]
+    fn soul_space_follows_gun_dispatch_order() {
+        assert_eq!(soul_space("~@"), SoulSpace::AliasRegistry);
+        assert_eq!(soul_space("~@alice"), SoulSpace::PublicKeyList);
+        assert_eq!(soul_space("~@alice.pub"), SoulSpace::PublicKeyList);
+
+        assert_eq!(
+            soul_space("~abc.def"),
+            SoulSpace::Signed("abc.def".to_string())
+        );
+        assert_eq!(
+            soul_space("abc~def.ghi"),
+            SoulSpace::Signed("def.ghi".to_string()),
+            "a content-tilde soul IS signed space to gun"
+        );
+        assert_eq!(
+            soul_space("~abc.def/child"),
+            SoulSpace::Signed("abc.def".to_string())
+        );
+
+        for public in [
+            "plainpublicsoul",
+            "abc~def",  // one part after ~
+            "~a",       // one part
+            "~~a.b",    // segment[1] = "~a.b", one part
+            "~",        // nothing after ~
+            "",
+        ] {
+            assert_eq!(soul_space(public), SoulSpace::Public, "soul {public:?}");
+        }
+    }
+
+    // ─── The bypass, end to end through `Message::try_from` ───────────────
+
+    /// ⭐ THE SECURITY REGRESSION TEST.
+    ///
+    /// An unsigned plain value in a CONTENT-TILDE soul must be rejected, and
+    /// it must be rejected at BOTH `allow_public_space` settings. Before the
+    /// fix this was accepted at `allow_public_space=true` (the production
+    /// default, `src/node.rs:129`) because BEAM classified the soul as public
+    /// space and never looked at the value.
+    ///
+    /// ⚠️ The `allow_public_space=false` arm is the one that proves the gate
+    /// is doing the work rather than the public-space policy: at `false` the
+    /// old code rejected the write for the WRONG reason ("public space writes
+    /// not allowed"), so a test that only checked `false` would have gone
+    /// green on the broken code.
+    #[test]
+    fn unsigned_put_into_content_tilde_soul_is_rejected() {
+        let msg = r##"{"put": {"abc~def.ghi": {"_": {"#": "abc~def.ghi", ">": {"k": 1700000000000}}, "k": "plain-unsigned"}}, "#": "bypass001"}"##;
+
+        for aps in [true, false] {
+            let res = Message::try_from(msg, Addr::noop(), aps);
+            assert!(
+                res.is_err(),
+                "unsigned put into a content-tilde soul MUST be rejected \
+                 (allow_public_space={aps}); it is signed space to gun"
+            );
+        }
+    }
+
+    /// The same bypass in a TRUE `~`-prefixed soul.
+    ///
+    /// This was ALSO accepted before the fix, and it is the case that proves
+    /// the non-envelope `continue` was half the defect: classification alone
+    /// would have routed this into `verify_sig`, which then skipped the
+    /// value. It is rejected now for the same reason as the content-tilde
+    /// case.
+    #[test]
+    fn unsigned_plain_value_into_tilde_soul_is_rejected() {
+        let msg = r##"{"put": {"~abc.def": {"_": {"#": "~abc.def", ">": {"k": 1700000000000}}, "k": "plain-unsigned"}}, "#": "bypass002"}"##;
+        assert!(
+            Message::try_from(msg, Addr::noop(), false).is_err(),
+            "signed space must not accept an unsigned scalar"
+        );
+    }
+
+    /// Adversarial: a link value in signed space. Gun rejects it too
+    /// (measured: "Unverified data."). A link is legitimate in PUBLIC space,
+    /// which is why this is scoped to signed souls only.
+    #[test]
+    fn unsigned_link_into_tilde_soul_is_rejected() {
+        let msg = r##"{"put": {"abc~def.ghi": {"_": {"#": "abc~def.ghi", ">": {"k": 1700000000000}}, "k": {"#": "other"}}}, "#": "bypass003"}"##;
+        assert!(
+            Message::try_from(msg, Addr::noop(), true).is_err(),
+            "an unsigned LINK in signed space must be rejected"
+        );
+    }
+
+    /// A number in signed space — the third non-envelope shape.
+    #[test]
+    fn unsigned_number_into_tilde_soul_is_rejected() {
+        let msg = r##"{"put": {"abc~def.ghi": {"_": {"#": "abc~def.ghi", ">": {"k": 1700000000000}}, "k": 42}}, "#": "bypass004"}"##;
+        assert!(
+            Message::try_from(msg, Addr::noop(), true).is_err(),
+            "an unsigned NUMBER in signed space must be rejected"
+        );
+    }
+
+    /// The `pub` exception: gun accepts `key == "pub"` when the value IS the
+    /// node's own claimed key. A real login depends on this, so the fail-
+    /// closed change must not break it.
+    #[test]
+    fn bare_pub_key_equal_to_owner_is_accepted() {
+        let msg = r##"{"put": {"~abc.def": {"_": {"#": "~abc.def", ">": {"pub": 1700000000000}}, "pub": "abc.def"}}, "#": "pubok001"}"##;
+        assert!(
+            Message::try_from(msg, Addr::noop(), false).is_ok(),
+            "the account's own bare pub key must still be accepted"
+        );
+    }
+
+    /// ...and a mismatched bare `pub` is rejected. Gun: "Account not same!".
+    #[test]
+    fn bare_pub_key_not_equal_to_owner_is_rejected() {
+        let msg = r##"{"put": {"~abc.def": {"_": {"#": "~abc.def", ">": {"pub": 1700000000000}}, "pub": "someone.else"}}, "#": "pubbad001"}"##;
+        assert!(
+            Message::try_from(msg, Addr::noop(), false).is_err(),
+            "a bare pub key that is not the owner's must be rejected"
+        );
+    }
+
 }
