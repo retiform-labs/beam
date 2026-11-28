@@ -1675,5 +1675,52 @@ mod tests {
             "a global trust must not leak into a scoped path"
         );
     }
-}
 
+    /// Regression: the public `User` futures must be `Send`.
+    ///
+    /// `trust`, `grant` and `secret` each used to hold a `std::sync::RwLock`
+    /// read guard across an `.await`. A std guard is not `Send`, so all three
+    /// futures were non-`Send` — unspawnable, unjoinable across a task
+    /// boundary, and invisible because a file-level
+    /// `#![allow(clippy::await_holding_lock)]` suppressed the lint that would
+    /// have said so.
+    ///
+    /// This is a COMPILE-TIME assertion. It runs nothing; the `impl Send + '_`
+    /// return bounds are the whole check, and they stop compiling if the
+    /// property is ever lost. A runtime test could not observe `Send`-ness at
+    /// all, because a non-`Send` future cannot be built into a test harness to
+    /// be inspected in the first place.
+    ///
+    /// Proven to bite: reverting ONE site to the old guard-at-the-top shape
+    /// makes `cargo clippy -p beamdb --lib -- -D warnings` report
+    /// `clippy::await_holding_lock` naming every await point inside that
+    /// function (`user.rs:561/567/568/571` when the reverted site was `secret`).
+    #[test]
+    fn public_user_futures_are_send() {
+        fn _trust_fut<'a>(
+            u: &'a User,
+            r: &'a str,
+            p: Option<&'a str>,
+            db: &'a mut Node,
+        ) -> impl Send + 'a {
+            u.trust(r, p, db)
+        }
+        fn _grant_fut<'a>(
+            u: &'a User,
+            r: &'a str,
+            e: &'a str,
+            p: &'a str,
+            db: &'a mut Node,
+        ) -> impl Send + 'a {
+            u.grant(r, e, p, db)
+        }
+        fn _secret_fut<'a>(
+            u: &'a User,
+            d: &'a JsonValue,
+            p: &'a str,
+            db: &'a mut Node,
+        ) -> impl Send + 'a {
+            u.secret(d, p, db)
+        }
+    }
+}
