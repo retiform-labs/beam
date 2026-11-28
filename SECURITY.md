@@ -67,13 +67,57 @@ ACL prevents an unauthorized write from existing anywhere.
   expires or the owner stops honouring it.
 - Global write rejection — see the ceiling above.
 
-**Known unfixed crypto gaps.** The full list, with measurements, is in
-[`docs/gun-parity-divergences.md`](docs/gun-parity-divergences.md) §8
-("KNOWN UNFIXED GAPS"). Two that matter most:
-- §8.1 `encrypt`/`decrypt` use a different base64 alphabet than Gun.js, so
-  the two sides cannot decrypt each other's ciphertext. Unfixed because a
-  naive fix would strand every encrypted grant and secret already on disk;
-  it needs a versioned migration.
-- §8.2 `grant()` writes the owner's backup under one key derivation and
-  `accept_grant()` reads it under another, so the owner cannot decrypt their
-  own backup. Unfixed.
+## Fixed since 0.19.2 — unreleased; upgrade once a release carrying these lands
+
+**Check whether your version has this by looking for `SoulSpace` in
+`src/message.rs`.** If it is absent, your build has the signed-space bypass
+below.
+
+Four defects were found by measuring against a real Gun.js peer rather than
+by reading its source. Two were authentication or availability failures, and
+both are worth understanding even after upgrading:
+
+- **Signed-space detection used the wrong rule, which was an authentication
+  bypass.** Gun decides a soul is signed space by `s.split('~')[1]` — *any*
+  `~` with a pubkey-shaped segment after it. BEAM tested only the **first
+  character**. So an attacker could mint `abc~<victimpub>`, which Gun
+  verifies against `<victimpub>` and **rejects unsigned**, while BEAM
+  classified it as public space and — under the default
+  `allow_public_space: true` — accepted it. Fixed: one `SoulSpace` derivation
+  now serves both the verification gate and the graph-owner key.
+- **Unsigned scalars were accepted into genuinely signed space.** The verifier
+  returned `continue` for any value that was not a string, not parseable as
+  JSON, or not a JSON object — so reclassifying a soul was not enough on its
+  own. A plain string written to `~<realpub>` was accepted even with
+  `allow_public_space = false`. Gun rejects plain strings, links and numbers
+  alike (`Unverified data`). Fixed; Gun's one legitimate exception — the
+  `pub` child whose value is the node's own key, which a real login sends
+  bare — is preserved.
+- **A remote panic on peer-supplied input.** `Nonce::<U12>::from_slice()`
+  panics on any length other than 12, and Gun sends **15-byte** IVs by
+  default. Any genuine Gun encryption envelope reaching BEAM's decrypt path
+  crashed the process. Fixed by length dispatch.
+- **Encryption could not interoperate at all, and the alphabet was not the
+  reason.** Gun encodes its KDF salt Latin-1-per-byte; BEAM used
+  `from_utf8_lossy`. A random 9-byte salt contains a byte >= 0x80 with
+  probability 511/512, so essentially no BEAM ciphertext ever opened in Gun.
+  Fixed, with the legacy derivation retained as a decrypt fallback.
+
+**Also fixed, and it cost data:** `grant()` sealed the owner's backup under
+`SHA256(epriv + salt)` while `accept_grant()` opened it under the ECDH key,
+so an owner could never decrypt their own backup. The writer was corrected.
+**Backups written before this release are permanently unrecoverable** — no
+code path derives the key they were sealed under, and that is deliberate
+rather than an oversight.
+
+**Still unfixed, and known.** The full list with measurements is in
+[`docs/gun-parity-divergences.md`](docs/gun-parity-divergences.md):
+- **`~@` alias records are validated by Gun and not by BEAM.** Gun requires
+  an alias's value to be a self-link and rejects otherwise (`Alias not
+  same!`). BEAM accepts any value there, so it is strictly more permissive.
+- **An unsigned `pub` child passes in any signed soul.** Gun behaves the
+  same, so this is parity rather than a regression — but it is a real
+  unsigned write path into signed space, and it is documented rather than
+  closed.
+- **No revocation, no key rotation, no global write rejection** — see the
+  ceiling above.
