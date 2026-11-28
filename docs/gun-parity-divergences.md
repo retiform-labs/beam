@@ -325,6 +325,8 @@ Gun **parses `r` into the certificate** (`certify.js` injects it when `policy.re
 
 ## §7 Expiry semantics differ by entry point — deliberately
 
+> **⚠️ COORDINATES RE-READ 2026-11-28 at HEAD `718c01a`.** Every line number in this section had drifted (the `check_cert` anchor was 335, now 512; `check_expiry` 57, now 95; the call site 816, now 1130). **The substance is unchanged and was re-verified this pass** — `check_cert` exists, the call site exists, and all three pinned tests exist by name. Only the addresses moved, which is exactly what §8.15 warns about: a line number is a timestamp, not a fact.
+
 **What Gun does.** `gun-js/sea/index.js:99`:
 
 ```js
@@ -337,11 +339,11 @@ The comparison is `msg.put['>'] > e` — the **put's own write state**, not the 
 
 | entry point | file:line | clock | semantics |
 |---|---|---|---|
-| `check_expiry` (shared private fn) | `src/sea/certify.rs:57-68` | **wall clock** | `expiry < now` ⇒ reject |
+| `check_expiry` (shared private fn) | `src/sea/certify.rs:95` | **wall clock** | `expiry < now` ⇒ reject |
 | `verify_certificate` | `src/sea/certify.rs:92-99` | wall clock, via `check_expiry` | lossy path |
 | `verify_certificate_raw` | `src/sea/certify.rs:125-133` | wall clock, via `check_expiry` | faithful path |
 
-The wall clock is read at `src/sea/certify.rs:59-62`:
+The wall clock is read at `src/sea/certify.rs:97-100`:
 
 ```rust
 let now = web_time::SystemTime::now()
@@ -359,10 +361,10 @@ if expiry < now {
 
 | you want | call |
 |---|---|
-| Gun-compatible, CRDT-deterministic verdict on a received put | `check_cert` (`src/sea/certify.rs:335`) |
+| Gun-compatible, CRDT-deterministic verdict on a received put | `check_cert` (`src/sea/certify.rs:512`) |
 | backward-compatible verdict on a certificate this crate produced or already stored | `verify_certificate` / `verify_certificate_raw` |
 
-**✅ `check_cert` NOW EXISTS** — `src/sea/certify.rs:335`, signature `check_cert(cert, putter, path, key, put_state)`, and it compares `put_state > expiry` (Gun's semantics, not the wall clock). **The ruled design landed in `61231a2`.**
+**✅ `check_cert` NOW EXISTS** — `src/sea/certify.rs:512`, signature `check_cert(cert, putter, path, key, put_state)`, and it compares `put_state > expiry` (Gun's semantics, not the wall clock). **The ruled design landed in `61231a2`.**
 
 ⚠️ **But note the signature is one parameter narrower than the blueprint proposed:** it takes `putter`, `path`, `key`, `put_state` — **not `owner`**. That is correct: the owner is only needed to verify the cert's *signature*, which `check_cert` deliberately does not do (it takes an already-authenticated `&Certificate`). The crypto stays in `verify_certificate_raw`; `check_cert` is policy only. The divergence from the blueprint is a simplification, not a gap.
 
@@ -370,14 +372,14 @@ if expiry < now {
 
 **Pinned.** `verify_certificate_raw_rejects_expired_certificate` (wall-clock path, with a GREEN control arm and a parsed-path cross-check proving the shared fn is reached from both sides) · `cert_expired_uses_put_state_not_wall_clock` · `cert_expiry_semantics_differ_between_check_cert_and_verify`.
 
-**✅ THE CALL SITE SHIPPED TOO** — `src/message.rs:816-824` passes the put's own timestamp as `put_state`:
+**✅ THE CALL SITE SHIPPED TOO** — `src/message.rs:1130-1137` passes the put's own timestamp as `put_state`:
 
 ```rust
 let put_state = timestamp.as_f64().unwrap_or(0.0);
 crate::sea::check_cert(&cert, putter, crate::sea::path_of(node_id), child_key, put_state)
 ```
 
-**⚠️ The doc comment at `src/message.rs:805-814` records the reasoning and is worth reading before touching it:** the cert's *signature* is verified with `verify_sync_raw` and **deliberately not** with `verify_certificate_raw`, because the latter also enforces `e` against the wall clock — which would reintroduce the very non-determinism that taking `put_state` removes. Signature in one function, expiry in another, one clock. **`unwrap_or(0.0)` on a missing timestamp means expiry never fires for a put with no numeric `>`** — named here as behaviour, not endorsed as a choice.
+**⚠️ The doc comment at `src/message.rs:1118-1128` records the reasoning and is worth reading before touching it:** the cert's *signature* is verified with `verify_sync_raw` and **deliberately not** with `verify_certificate_raw`, because the latter also enforces `e` against the wall clock — which would reintroduce the very non-determinism that taking `put_state` removes. Signature in one function, expiry in another, one clock. **`unwrap_or(0.0)` on a missing timestamp means expiry never fires for a put with no numeric `>`** — named here as behaviour, not endorsed as a choice.
 
 ---
 
