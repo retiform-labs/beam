@@ -1231,5 +1231,262 @@ mod tests {
             "a tampered owner backup must fail the AEAD"
         );
     }
+
+    // ─── T3.3 coverage: failure paths the recon named ───
+
+    /// `secret()` has NO callers in `src/` outside its own tests (it is
+    /// exercised by `sea::mod` integration tests). It is live API, not dead
+    /// code, so it gets a failure-path test here rather than removal.
+    #[tokio::test]
+    async fn secret_rejects_unauthenticated_user() {
+        let mut node = crate::Node::new();
+        let alice = User::create("alice_unauth", "passA", &mut node)
+            .await
+            .unwrap();
+        alice.leave();
+        assert!(!alice.is_authenticated(), "control: leave() unauthenticated");
+
+        let res = alice.secret(&json!({"k": "v"}), "some/path", &mut node).await;
+        assert!(
+            matches!(res, Err(SeaError::NotAuthenticated)),
+            "an unauthenticated user must not be able to write a secret, got {res:?}"
+        );
+    }
+
+    /// `trust()`'s `NotAuthenticated` arm -- same shape, different primitive.
+    #[tokio::test]
+    async fn trust_rejects_unauthenticated_user() {
+        let mut node = crate::Node::new();
+        let alice = User::create("alice_unauth2", "passA", &mut node)
+            .await
+            .unwrap();
+        let bob = User::create("bob_unauth2", "passB", &mut node)
+            .await
+            .unwrap();
+        let bob_pair = bob.pair();
+        alice.leave();
+
+        let res = alice.trust(&bob_pair.pub_key, Some("a/b"), &mut node).await;
+        assert!(
+            matches!(res, Err(SeaError::NotAuthenticated)),
+            "an unauthenticated user must not be able to issue trust, got {res:?}"
+        );
+    }
+
+    /// `grant()`'s `NotAuthenticated` arm.
+    #[tokio::test]
+    async fn grant_rejects_unauthenticated_user() {
+        let mut node = crate::Node::new();
+        let alice = User::create("alice_unauth3", "passA", &mut node)
+            .await
+            .unwrap();
+        let bob = User::create("bob_unauth3", "passB", &mut node)
+            .await
+            .unwrap();
+        let bob_pair = bob.pair();
+        alice.leave();
+
+        let res = alice
+            .grant(
+                &bob_pair.pub_key,
+                bob_pair.epub_key.as_ref().unwrap(),
+                "docs/shared",
+                &mut node,
+            )
+            .await;
+        assert!(
+            matches!(res, Err(SeaError::NotAuthenticated)),
+            "an unauthenticated user must not be able to issue a grant, got {res:?}"
+        );
+    }
+
+    // ─── T3.3 coverage: verify_trust failure paths ───
+    //
+    // `verify_trust` has a SINGLE `Ok(false)` arm in this file (`_ => return
+    // Ok(false)` when the trust node is absent or not Text). The recon brief
+    // said "four"; measured, it is one. The other falsy outcomes come from
+    // `is_pubkey_certified` returning false, which is covered below.
+
+    /// No trust node at all -> `Ok(false)`, not an error. Absence of a
+    /// certificate is a legitimate "not trusted", not a failure to answer.
+    #[tokio::test]
+    async fn verify_trust_is_false_when_no_certificate_exists() {
+        let mut node = crate::Node::new();
+        let alice = User::create("alice_vt1", "passA", &mut node)
+            .await
+            .unwrap();
+        let bob = User::create("bob_vt1", "passB", &mut node)
+            .await
+            .unwrap();
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+
+        let got = verify_trust(
+            &alice_pair.pub_key,
+            &bob_pair.pub_key,
+            Some("never/trusted"),
+            &mut node,
+        )
+        .await
+        .expect("absence must be Ok(false), not an error");
+
+        assert!(!got, "an absent certificate means not trusted");
+    }
+
+    /// A certificate exists but certifies a DIFFERENT key -> `Ok(false)`.
+    /// This is the `is_pubkey_certified` false arm.
+    #[tokio::test]
+    async fn verify_trust_is_false_for_an_uncertified_writer() {
+        let mut node = crate::Node::new();
+        let alice = User::create("alice_vt2", "passA", &mut node)
+            .await
+            .unwrap();
+        let bob = User::create("bob_vt2", "passB", &mut node)
+            .await
+            .unwrap();
+        let mallory = User::create("mallory_vt2", "passM", &mut node)
+            .await
+            .unwrap();
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+        let mallory_pair = mallory.pair();
+
+        // Alice trusts BOB only.
+        alice
+            .trust(&bob_pair.pub_key, Some("scoped/path"), &mut node)
+            .await
+            .unwrap();
+
+        // Control: bob IS trusted.
+        assert!(
+            verify_trust(
+                &alice_pair.pub_key,
+                &bob_pair.pub_key,
+                Some("scoped/path"),
+                &mut node
+            )
+            .await
+            .unwrap(),
+            "control: bob must be trusted"
+        );
+
+        // Mallory is not on the certificate.
+        let got = verify_trust(
+            &alice_pair.pub_key,
+            &mallory_pair.pub_key,
+            Some("scoped/path"),
+            &mut node,
+        )
+        .await
+        .expect("an uncertified writer is Ok(false), not an error");
+        assert!(!got, "mallory was never certified for this path");
+    }
+
+    /// A trust node holding a NON-envelope value is likewise `Ok(false)` via
+    /// the same `_ =>` arm -- this is the "wrong BeamValue variant" half of it.
+    #[tokio::test]
+    async fn verify_trust_is_false_when_node_is_not_text() {
+        let mut node = crate::Node::new();
+        let alice = User::create("alice_vt3", "passA", &mut node)
+            .await
+            .unwrap();
+        let bob = User::create("bob_vt3", "passB", &mut node)
+            .await
+            .unwrap();
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+
+        // Write a non-Text value where a certificate would live.
+        let mut n = node
+            .get(&format!("~{}", alice_pair.pub_key))
+            .get("trust")
+            .get("weird__path");
+        let _ = n.put(BeamValue::Bit(true)).await;
+
+        let got = verify_trust(
+            &alice_pair.pub_key,
+            &bob_pair.pub_key,
+            Some("weird/path"),
+            &mut node,
+        )
+        .await
+        .expect("a non-Text node is Ok(false), not an error");
+        assert!(!got, "a Bit is not a certificate");
+    }
+
+    /// A trust node holding TEXT THAT IS NOT JSON -> `VerificationFailed`.
+    /// This is the error arm, distinct from the three `Ok(false)` arms above.
+    #[tokio::test]
+    async fn verify_trust_errors_on_malformed_certificate_json() {
+        let mut node = crate::Node::new();
+        let alice = User::create("alice_vt4", "passA", &mut node)
+            .await
+            .unwrap();
+        let bob = User::create("bob_vt4", "passB", &mut node)
+            .await
+            .unwrap();
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+
+        let mut n = node
+            .get(&format!("~{}", alice_pair.pub_key))
+            .get("trust")
+            .get("bad__json");
+        let _ = n.put(BeamValue::Text("not json at all".to_string())).await;
+
+        let res = verify_trust(
+            &alice_pair.pub_key,
+            &bob_pair.pub_key,
+            Some("bad/json"),
+            &mut node,
+        )
+        .await;
+        assert!(
+            matches!(res, Err(SeaError::VerificationFailed)),
+            "malformed certificate JSON must be VerificationFailed, got {res:?}"
+        );
+    }
+
+    /// The `global` (path = None) slot is a distinct key from any real path.
+    /// A `None` trust and a `Some("global")` trust must not be confused.
+    #[tokio::test]
+    async fn verify_trust_none_path_uses_the_global_slot() {
+        let mut node = crate::Node::new();
+        let alice = User::create("alice_vt5", "passA", &mut node)
+            .await
+            .unwrap();
+        let bob = User::create("bob_vt5", "passB", &mut node)
+            .await
+            .unwrap();
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+
+        // Trust with NO path writes the `global` slot.
+        alice
+            .trust(&bob_pair.pub_key, None, &mut node)
+            .await
+            .unwrap();
+
+        // Reading with None sees it.
+        assert!(
+            verify_trust(&alice_pair.pub_key, &bob_pair.pub_key, None, &mut node)
+                .await
+                .unwrap(),
+            "the global slot must authorise bob"
+        );
+
+        // Reading a DIFFERENT path does not.
+        assert!(
+            !verify_trust(
+                &alice_pair.pub_key,
+                &bob_pair.pub_key,
+                Some("unrelated/path"),
+                &mut node
+            )
+            .await
+            .unwrap(),
+            "a global trust must not leak into a scoped path"
+        );
+    }
 }
 
