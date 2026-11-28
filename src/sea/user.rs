@@ -443,8 +443,41 @@ impl User {
             .get(recipient_pubkey);
         let _ = grant_node.put(signed_recipient).await;
 
-        // 4b. Store owner backup (self-encrypted)
-        let enc_for_owner = encrypt(&json!(sec), pair, None).await?;
+        // 4b. Store owner backup, encrypted under the SAME key agreement the
+        // reader derives.
+        //
+        // `accept_grant` opens every copy with
+        // `decrypt_symmetric(enc, secret(owner_epub, pair))` -- the raw
+        // ECDH(epriv, owner_epub) x-coordinate as the AES key. The recipient
+        // copy above already satisfies that contract
+        // (`encrypt_symmetric(.., &dh_bytes)`, where `dh_bytes` is the same
+        // ECDH secret from the granting side).
+        //
+        // The owner copy used to call `encrypt(&json!(sec), pair, None)`,
+        // which is a DIFFERENT KDF -- `SHA256(epriv + salt)` -- and emits an
+        // `s` salt field the symmetric reader never reads. So the owner could
+        // never decrypt their own backup: the signature verified and the AEAD
+        // then failed, every time.
+        //
+        // Fixing the WRITER rather than the reader keeps the two copies
+        // symmetric and leaves the single reader contract untouched.
+        // ECDH(epriv, own_epub) is a valid self key agreement and is derivable
+        // only by the holder of the private key, which is exactly the
+        // confidentiality property this backup needs.
+        //
+        // NOTE: any owner backup written before this change is encrypted with
+        // the old `SHA256(epriv + salt)` key and remains undecryptable by
+        // `accept_grant`. That is accepted, not migrated -- see the
+        // `owner_backup_written_by_old_writer_is_unrecoverable` test.
+        let owner_epub = pair
+            .epub_key
+            .as_ref()
+            .ok_or_else(|| SeaError::Crypto("no epub".into()))?;
+        let owner_dh = secret(owner_epub, pair).await?;
+        let owner_dh_bytes = BASE64_URL_SAFE_NO_PAD
+            .decode(&owner_dh)
+            .map_err(|_| SeaError::Crypto("bad owner dh".into()))?;
+        let enc_for_owner = encrypt_symmetric(&json!(sec), &owner_dh_bytes).await?;
         let signed_owner = sign_value(&enc_for_owner, pair).await?;
         let mut owner_grant_node = db
             .get(&format!("~{}", pair.pub_key))
@@ -682,17 +715,21 @@ mod tests {
     /// signature by the owner, and that signature must verify against the
     /// owner's pubkey -- the same key the recipient copy verifies against.
     ///
-    /// SCOPE NOTE (deliberate, and the reason this test does NOT call
-    /// `accept_grant`): the owner copy is encrypted by `grant()` with
-    /// `encrypt(&json!(sec), pair, None)` -- SELF-encryption, whose AES key is
-    /// `SHA256(epriv + salt)`. `accept_grant` opens every copy with
-    /// `decrypt_symmetric(secret(owner_epub, pair))` -- an ECDH key. Those are
-    /// two different KDFs, so the owner can never decrypt their own backup
-    /// through `accept_grant`. That is a REAL pre-existing defect, found while
-    /// writing this test and reported rather than fixed here (it is a `grant()`/
-    /// `accept_grant` key-derivation question, not the signature gate this
-    /// commit adds). Asserting it here would fail for a reason unrelated to this
-    /// change, and silently skipping it would hide it.
+    /// SCOPE NOTE: this test asserts only the SIGNATURE identity of the owner
+    /// backup, deliberately not its decryptability.
+    ///
+    /// HISTORICAL (kept so the record is readable): the owner copy used to be
+    /// encrypted by `grant()` with `encrypt(&json!(sec), pair, None)` --
+    /// self-encryption under `SHA256(epriv + salt)` -- while `accept_grant`
+    /// opens every copy with `decrypt_symmetric(secret(owner_epub, pair))`, an
+    /// ECDH key. Two different KDFs, so the owner could never decrypt their own
+    /// backup.
+    ///
+    /// That defect is now FIXED in the writer (see `grant` step 4b), so the
+    /// decryptability assertion lives in
+    /// `owner_backup_roundtrips_through_accept_grant`. Splitting the two keeps
+    /// this test measuring exactly one property: that both copies carry the
+    /// owner's signature and nothing else's.
     #[tokio::test]
     async fn accept_grant_owner_backup_signature_verifies() {
         let (alice, bob, mut node) = granted_fixture().await;
@@ -1018,5 +1055,181 @@ mod tests {
             .expect("the nested form must still be accepted");
     }
 
+    // ─── T3.3: the owner backup key-derivation mismatch ───
+
+    /// REGRESSION for the defect this commit fixes: the owner's own backup at
+    /// `~{owner}/grant/{path}/{owner_pub}` must decrypt through
+    /// `accept_grant`.
+    ///
+    /// Before the fix this failed at the AEAD: the writer used
+    /// `SHA256(epriv + salt)` and the reader used the raw ECDH x-coordinate.
+    /// Watched red first -- see the commit message.
+    #[tokio::test]
+    async fn owner_backup_roundtrips_through_accept_grant() {
+        let (alice, _bob, mut node) = granted_fixture().await;
+        let alice_pair = alice.pair();
+
+        // Read the owner copy exactly as `accept_grant` would: owner_pubkey is
+        // alice, and the `pair` is alice's own.
+        let recovered = accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_pair.epub_key.as_ref().unwrap(),
+            &alice_pair,
+            &mut node,
+        )
+        .await
+        .expect("the owner must be able to decrypt their own backup");
+
+        assert!(!recovered.is_empty(), "recovered secret must not be empty");
+    }
+
+    /// Both copies must yield the SAME secret.
+    ///
+    /// This is the property that makes the backup a backup: if the owner and
+    /// the recipient recovered different secrets, one of them would be
+    /// decrypting the wrong data.
+    #[tokio::test]
+    async fn owner_and_recipient_recover_the_same_secret() {
+        let (alice, bob, mut node) = granted_fixture().await;
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+        let alice_epub = alice_pair.epub_key.as_ref().unwrap();
+
+        let from_owner = accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_epub,
+            &alice_pair,
+            &mut node,
+        )
+        .await
+        .expect("owner copy must decrypt");
+
+        let from_recipient = accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_epub,
+            &bob_pair,
+            &mut node,
+        )
+        .await
+        .expect("recipient copy must decrypt");
+
+        assert_eq!(
+            from_owner, from_recipient,
+            "both copies must carry the same data secret"
+        );
+    }
+
+    /// A backup written by the OLD writer is unrecoverable, and that is
+    /// accepted rather than migrated.
+    ///
+    /// This test writes exactly what the old `grant()` produced --
+    /// `encrypt(&json!(sec), pair, None)` under `SHA256(epriv + salt)` -- and
+    /// asserts `accept_grant` refuses it. Asserting the failure is the point:
+    /// it pins the migration decision so nobody silently "fixes" the reader to
+    /// accept a key the writer no longer produces.
+    #[tokio::test]
+    async fn owner_backup_written_by_old_writer_is_unrecoverable() {
+        let (alice, _bob, mut node) = granted_fixture().await;
+        let alice_pair = alice.pair();
+
+        // Reproduce the OLD owner-backup bytes byte-for-byte. The secret value
+        // is irrelevant -- only the KDF matters to this assertion.
+        let legacy_enc = encrypt(&json!("AAAABBBBCCCCDDDDEEEEFF"), &alice_pair, None)
+            .await
+            .expect("old-writer encryption must succeed");
+        let legacy_signed = sign_value(&legacy_enc, &alice_pair).await.unwrap();
+        let legacy_text = match legacy_signed {
+            BeamValue::Text(t) => t,
+            other => panic!("sign_value returned {other:?}"),
+        };
+
+        // The signature over this legacy blob is valid, so a rejection cannot
+        // be blamed on the gate.
+        let legacy_json: JsonValue = serde_json::from_str(&legacy_text).unwrap();
+        verify_sync(&legacy_json, &alice_pair.pub_key)
+            .expect("control: the legacy blob is correctly signed");
+
+        write_grant(
+            &mut node,
+            &alice_pair.pub_key,
+            "docs__shared",
+            &alice_pair.pub_key,
+            &legacy_text,
+        )
+        .await;
+
+        let res = accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_pair.epub_key.as_ref().unwrap(),
+            &alice_pair,
+            &mut node,
+        )
+        .await;
+
+        assert!(
+            res.is_err(),
+            "an owner backup under the RETIRED `SHA256(epriv+salt)` KDF must stay \
+             unrecoverable through accept_grant; if this starts passing, the \
+             reader has been changed to accept a key the writer no longer makes"
+        );
+    }
+
+    /// The owner backup is still AEAD-protected: a tampered ciphertext is
+    /// rejected even though the signature is re-made valid.
+    #[tokio::test]
+    async fn owner_backup_rejects_tampered_ciphertext() {
+        let (alice, _bob, mut node) = granted_fixture().await;
+        let alice_pair = alice.pair();
+
+        let text = read_grant(
+            &mut node,
+            &alice_pair.pub_key,
+            "docs__shared",
+            &alice_pair.pub_key,
+        )
+        .await
+        .expect("owner backup must exist");
+        let outer: JsonValue = serde_json::from_str(&text).unwrap();
+        let mut enc: JsonValue = serde_json::from_str(outer["m"].as_str().unwrap()).unwrap();
+
+        let ct = enc["ct"].as_str().unwrap().to_string();
+        let mut chars: Vec<char> = ct.chars().collect();
+        chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
+        enc["ct"] = json!(chars.into_iter().collect::<String>());
+
+        // Re-sign with the owner's real key so the ECDSA gate passes and only
+        // the AEAD can catch this.
+        let resigned = sign_value(&enc, &alice_pair).await.unwrap();
+        let resigned_text = match resigned {
+            BeamValue::Text(t) => t,
+            other => panic!("sign_value returned {other:?}"),
+        };
+        write_grant(
+            &mut node,
+            &alice_pair.pub_key,
+            "docs__shared",
+            &alice_pair.pub_key,
+            &resigned_text,
+        )
+        .await;
+
+        let res = accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_pair.epub_key.as_ref().unwrap(),
+            &alice_pair,
+            &mut node,
+        )
+        .await;
+
+        assert!(
+            res.is_err(),
+            "a tampered owner backup must fail the AEAD"
+        );
+    }
 }
 
