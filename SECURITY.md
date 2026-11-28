@@ -110,20 +110,29 @@ against the next.
   a genuine envelope is still accepted — otherwise a reject-every-string patch
   would pass every test in the set.
 
-**⚠️ AND ONE MORE IS STILL OPEN — the fifth bypass, and it is NOT fixed.**
+**✅ AND THE FIFTH BYPASS IS NOW CLOSED — by REFUSAL, not by repair.**
 `docs/gun-parity-divergences.md` §8.17. BEAM's **new-format** `{m,s}` arm
-verifies a signature over the payload only. Gun's `SEA.opt.pack` *rebuilds*
+verified a signature over the payload only. Gun's `SEA.opt.pack` *rebuilds*
 `{m:{'#':soul,'.':key,':':data,'>':state}, s}` from the frame, so Gun's signed
 bytes bind soul, child key AND state; BEAM's bind none of the three.
 **Measured consequence:** any owner-signed `{m,s}` blob an attacker has SEEN — a
 grant ciphertext, or a certificate travelling in `+` — can be re-planted as a
 child value at any child key, in any soul under the same owner, with any state
 (`9e15` wins last-write-wins permanently), and it is ACCEPTED.
-**Bounded, and the bound matters:** cross-owner transplant is REJECTED
-(measured), so this is a binding gap *inside one owner's own graph*, never a
-forgery of another owner's data. **Upgrading does not fix it.** It needs a
-protocol change — verify the Gun `pack` shape, or refuse the new-format arm on
-ingest — not a guard.
+**Bounded, and the bound matters:** cross-owner transplant was REJECTED
+(measured), so this was a binding gap *inside one owner's own graph*, never a
+forgery of another owner's data.
+**The fix is a REFUSAL:** the `{m,s}` arm now returns an error in signed space
+instead of accepting. A signature that does not commit to the location cannot be
+made to commit to it — you cannot bind an unbound signature after the fact. The
+old-format `{: ,~}` path is the only shape on this stack whose signature covers
+`{#,.,:,>}`, and it is what legitimate writers should use.
+**Measured cost: none.** `wire_live` (BEAM↔Gun) 8/8, cross-impl parity 17/17 and
+cross-backend mesh all stayed green — because nothing legitimate was writing
+new-format into signed space; only the hole was.
+⚠️ **The stronger fix is still owed:** `sign_value` must sign the location
+(old-format shape, as `cert_put` already does) across 4 production call sites.
+The refusal stops the acceptance in the meantime and is not a substitute for it.
 
 ⚠️ **The pattern worth carrying, now at four firings:** each of these bypasses
 was invisible to the tests written for the previous one, because the tests
@@ -131,6 +140,17 @@ enumerated *shapes* the author had thought of. The fourth hid behind six
 measured-closed shapes; the fifth hid behind fifteen *shapes carrying invalid
 signatures*. **A valid signature over the wrong claims is a different question
 from an invalid signature, and only asking the first question finds it.**
+
+⚠️ **And a fifth lesson, about this document itself.** The first write-up of the
+fifth bypass asserted Gun's behaviour **from reading Gun's source**, and it was
+wrong: the rebuild it quoted is guarded three lines above by a check that
+new-format values fail. Executing a live Gun peer falsified it in one probe.
+**Any claim of the form "the reference does X and we do Y" requires running the
+reference — a quoted code block is not an execution.** The consequence reached
+further than the error: Gun **rejects BEAM's grant/secret blobs outright**,
+because their `m` is object-JSON-text and Gun's fallback verifier hashes
+`"[object Object]"`. BEAM's real interop gap with Gun is *upstream* of signature
+binding, and it was invisible until the reference was executed.
 
 Six defects are listed below. The first three were found by measuring against a
 real Gun.js peer rather than by reading its source; the two newest (above) were

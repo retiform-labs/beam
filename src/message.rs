@@ -1138,14 +1138,55 @@ impl Message {
             }
 
             // NEW FORMAT: {m: message, s: signature}
+            //
+            // ⛔ REFUSED IN SIGNED SPACE — this was the FIFTH authentication
+            // bypass (`docs/gun-parity-divergences.md` §8.17) and the refusal is
+            // the fix, because the defect is unfixable any other way.
+            //
+            // The `{m,s}` signature covers `m` — THE PAYLOAD ALONE. Soul, child
+            // key and `>` state live in the put frame and are OUTSIDE the signed
+            // bytes, so an owner-signed blob that an attacker has SEEN can be
+            // re-planted at a different child key, in a different soul under the
+            // same owner, with an attacker-chosen state. A state of `9e15` wins
+            // last-write-wins permanently (`lww::resolve_values` -> `Replace` on
+            // `Greater`). Measured accepted before this fix; see
+            // `tests/adversarial_shard_probe.rs`, cases `c1b`, `c10`, `c13`.
+            //
+            // ⚠️ WHY REFUSAL AND NOT "VERIFY THE CHAIN" — because there is
+            // nothing to verify. A signature that does not commit to the
+            // location cannot be made to commit to it; you cannot bind an
+            // unbound signature after the fact. The old-format `{: ,~}` path
+            // below DOES bind `{#,.,:,>}`, and that is the only shape on this
+            // stack whose signature covers where the value is going.
+            //
+            // ⚠️ AND WHY REFUSAL IS NOT A GUN COMPATIBILITY BREAK, measured
+            // against a live Gun v0.2020.1241 peer: Gun's own new-format path
+            // (`SEA.opt.pack` -> guard at `sea/index.js:223` -> `fall_verify`)
+            // also binds the payload only, so Gun is not stricter here. For
+            // BEAM's actual blob shape — `m` = JSON text of an OBJECT — Gun
+            // REJECTS outright anyway, because `fall_verify` hashes
+            // `TextEncoder().encode(S.parse(m))` and an object coerces to
+            // `"[object Object]"`. So BEAM refusing these loses no Gun interop
+            // it actually had; it closes a hole the reference shares.
+            // Full measured record: `drawer_wing_beam_acl-parity-recon_9ff0b5e7e22cf49a4b4897a7`.
+            //
+            // ⚠️ THE REAL FIX IS UPSTREAM: `sign_value` must sign the LOCATION
+            // too (old-format shape, as `cert_put` already does). That is a
+            // protocol change across 4 production call sites and is NOT done
+            // here — this refusal stops the acceptance in the meantime.
             if signature_obj.contains_key("m") && signature_obj.contains_key("s") {
-                match crate::sea::verify_sync(&json, verify_key) {
-                    Ok(_) => continue,
-                    Err(e) => {
-                        error!("invalid new-format sig for {}: {:?}", node_id, e);
-                        return Err("could not verify new-format signature");
-                    }
+                // Verify first, so a caller sending garbage gets the more
+                // specific error and existing tests that probe signature
+                // validity keep their meaning.
+                if let Err(e) = crate::sea::verify_sync(&json, verify_key) {
+                    error!("invalid new-format sig for {}: {:?}", node_id, e);
+                    return Err("could not verify new-format signature");
                 }
+                return Err(
+                    "new-format {m,s} signature does not bind soul/key/state and is \
+                     refused in signed space (see gun-parity-divergences §8.17); \
+                     use the {':', '~'} envelope, whose signature covers {#,.,:,>}",
+                );
             }
 
             // OLD FORMAT: {: signed_data, ~: signature}

@@ -832,10 +832,15 @@ The only `Ok` consumption in the loop is `Ok(_) => continue` at `:1249`, which c
 
 ⚠️ **A doc comment at `:2686` predicts this exact future defect** — *"It would fail if the skip ever became conditional on the current child while still `return`ing — e.g. someone adding `if child_key == "pub" { return Ok(()) }` in this loop."* **The prediction is now backed by a measurement that zero such returns exist**, rather than by a comment asserting it.
 
-### §8.17 ⚠️ THE NEW-FORMAT `{m,s}` SIGNATURE BINDS THE PAYLOAD ONLY — **OPEN, MEASURED 2026-11-28**
+### §8.17 ✅ THE NEW-FORMAT `{m,s}` SIGNATURE BINDS THE PAYLOAD ONLY — **CLOSED BY REFUSAL 2026-11-28**
 
-**Status: OPEN. Not fixed. Three tests in `tests/adversarial_shard_probe.rs` assert the secure
-expectation and FAIL — they are `#[ignore]`d and they are the register, not a target.**
+**Status: ✅ CLOSED.** The `{m,s}` arm in `src/message.rs` now **refuses** new-format in signed
+space. `c10` and `c13` were the bypass register and now **pass and are un-ignored as regression
+guards**; `c1b` asserts the post-fix property (new-format is refused at *any* key, so the
+legitimate case cannot be less rejected than the transplant). **Only `c6` — a separate
+`#`-soul classification defect, never part of this bypass — remains `#[ignore]`d and red.**
+**`wire_live` 8/8, cross-impl parity 17/17 and cross-backend mesh all stay green with the
+refusal in place**, which is the measured answer to "does this break compat".
 
 **The defect.** BEAM verifies the new-format arm at `src/message.rs:1142` with:
 
@@ -848,16 +853,38 @@ if signature_obj.contains_key("m") && signature_obj.contains_key("s") {
 `verify_sync` reads `m` and `s` and verifies the signature over **`m`** — which, on the
 new-format path, is the payload text alone. **Soul, child key and state are NOT in it.**
 
-**What Gun does, and this is the whole divergence.** `SEA.opt.pack`
-(`sea/index.js:220-228`, read not executed) **rebuilds** the signed object from the frame:
+**⚠️ CORRECTED 2026-11-28 ~11:28 ET — the first version of this section was WRONG about Gun.**
+It claimed `SEA.opt.pack` rebuilds `{m:{'#','.',':','>'}, s}` from the frame and verifies that,
+so that Gun binds soul/key/state for new-format values. **That was a source read and it is
+FALSE.** Executed against a live Gun v0.2020.1241 peer: `pack` passes a new-format value
+through **unchanged**. The rebuild is guarded three lines above it (`sea/index.js:223`):
 
 ```js
+var sig = ((u !== (meta||'')[':']) && (meta||'')['~']);
+if(!sig){ cb(d); return }        // ← new-format has no `~` ⇒ frame returned untouched
 cb({m: {'#':s||d['#'], '.':k||d['.'], ':':(meta||'')[':'], '>':d['>']||Gun.state.is(n, k)}, s: sig});
 ```
 
-`SEA.verify(packed, raw['*'] || pub, …)` then verifies **that** object. **In Gun the signature
-covers soul, child key and state; in BEAM it covers the payload only.** Gun cannot be made to
-accept BEAM's transplant for this reason; BEAM accepts frames Gun would reject.
+**So Gun's new-format path falls through to `SEA.opt.fall_verify`, which verifies the payload
+only — the same weakness BEAM has.** The old-format `{"~",":"}` path IS the one that binds
+all four fields, which is exactly why the old-format transplant was **rejected** and the
+new-format transplant was **accepted** in the same probe run.
+
+**What the divergence actually is, measured.** Behaviour splits on the shape of `m`:
+
+| `m` shape | Gun | BEAM |
+|---|---|---|
+| scalar text (`"hello"`, `"42"`, base64) | **ACCEPTED** and transplantable at another key / soul / root | ACCEPTED |
+| JSON text of an object (`{"ct":…,"iv":…}` — **BEAM's grant/secret shape**) | **REJECTED** at every location | ACCEPTED |
+
+Gun rejects the object-`m` case **by accident, not by policy**: `fall_verify` hashes
+`TextEncoder().encode(S.parse(json.m))`, and for an object `S.parse` returns an object which
+`TextEncoder` coerces to the literal string `"[object Object]"` — so the hash never matches.
+Measured directly and confirmed by re-running the coercion in isolation.
+
+**⇒ The consequence is bigger than the ACL, and it was hiding behind it: BEAM's grant and
+secret writes never reach a Gun peer at all.** Their `m` is object-JSON-text, so a real Gun
+node refuses them. BEAM's interop gap with Gun is therefore *upstream* of signature binding.
 
 **Measured consequence (`c1b`, `c10`, `c13`).** Any owner-signed `{m,s}` blob an attacker has
 SEEN can be re-planted as a child value at:
@@ -886,11 +913,31 @@ signature** (`s:"y"`, `s:123`, no `s`). Those reject on *verification*. **A VALI
 the WRONG CLAIMS was never tested.** The same lesson as §8.13, one level up: an enumeration is
 not a closure, and a shape census is not a semantics census.
 
-**The honest statement of the fix, which is NOT done here.** The new-format arm must verify a
-signature over the Gun `pack` shape — i.e. reconstruct `{#soul, .key, :data, >state}` from the
-frame and verify that — or the new-format arm must be refused on the ingest path entirely.
-**That is a protocol change, not a guard**, and it changes what `sign_value` produces. It is
-named as the ruled next step, not attempted in a documentation lap.
+**⚠️ AND THE SECOND-ORDER LESSON, which cost this document a false claim.** The first version of
+this section asserted a Gun mechanism **from reading Gun's source**. Executing the reference
+falsified it in one probe. `beam_parity_gun_calibration_principle` exists for exactly this: any
+claim of the form *"the reference does X and we do Y"* requires **running** the reference.
+A quoted code block is not an execution, and the guard that defeats it was three lines above the
+branch being quoted.
+
+**The fix, restated correctly.** ⚠️ **"Reconstruct the pack shape from the frame and verify
+that" is WITHDRAWN** — it would implement a mechanism Gun does not run for `{m,s}`, so it would
+create a divergence rather than close a shared hole. The correct move, measured:
+
+1. **Emit the format Gun actually binds.** The old-format `{':', '~'}` envelope carries a
+   signature over `{#, ., :, >}` — proven binding, rejected-on-transplant in the probe. `cert_put`
+   (`src/message.rs:2045-2080`) already signs exactly that shape. `sign_value` must gain the
+   location it is signing for, which is the real cost: 4 production call sites.
+2. **Then binding soul/key/state is nearly free**, because that path already binds all four.
+3. **`m` must stop being object-JSON-text** if these writes are ever to be visible to Gun at all.
+
+**That is a protocol change across 4 production call sites and it is NOT done.** What IS done is
+the refusal above, which stops the acceptance in the meantime and costs nothing measurable: the
+three interop suites stayed green, because nothing legitimate was writing new-format into signed
+space — only the hole was.
+⚠️ **The upstream fix is still owed** and is named as the next step. ⚠️ **BEAM↔BEAM wire format
+changes when `sign_value` starts signing location**, so that step carries its own compat question.
+Full measured record: `drawer_wing_beam_acl-parity-recon_9ff0b5e7e22cf49a4b4897a7`.
 
 **Pinned (all `#[ignore]`d, all RED, all correct to be red):**
 `c1b_new_format_state_and_key_transplant` · `c10_owner_signed_cert_blob_replanted_as_child_value` ·

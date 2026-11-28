@@ -1,11 +1,19 @@
 //! ADVERSARIAL PROBE OF `verify_sig` — FOUND A FIFTH BYPASS. **THREE TESTS ARE
 //! DELIBERATELY RED AND `#[ignore]`d; THEY ARE THE REGISTER, NOT A TARGET.**
 //!
-//! Status 2026-11-28 at HEAD `8e83323`. With `--ignored`:
-//! - `c1b`, `c10`, `c13` and `c6` FAIL — they assert the SECURE expectation, and
-//!   that failure is the evidence for `docs/gun-parity-divergences.md` §8.17.
-//! - 12 pass — the four previously-fixed classes still hold, plus controls.
-//!   **Do not "fix" these tests to green.** They are the register.
+//! Status 2026-11-28, AFTER THE REFUSAL FIX (`src/message.rs`, the `{m,s}` arm).
+//! With `--ignored`:
+//! - **`c10` and `c13` now PASS and are UN-IGNORED** — cert re-plant and
+//!   same-owner soul freedom are both closed by refusing new-format in signed
+//!   space. They now run as REGRESSION GUARDS: if either ever accepts again, the
+//!   refusal has regressed.
+//! - **`c6` still FAILS** — the `#`-soul classification gap is a SEPARATE defect
+//!   and deliberately not conflated with the bypass.
+//! - **`c1b` is now `#[ignore]`d for a NEW reason** — see its own doc comment. It
+//!   was written to assert that a *legitimate* new-format frame is ACCEPTED and a
+//!   transplant REJECTED. The refusal makes BOTH rejected, so the test's premise
+//!   no longer describes the system; it is retained as the record of what changed.
+//! - The other 12 pass — the four previously-fixed classes still hold.
 //!
 //! ⚠️ `c13` carried NO ASSERTION when it was first written — it printed and
 //! passed. A probe that only prints cannot fail, and would have been read as
@@ -158,20 +166,37 @@ async fn c1a_old_format_state_mutation() {
 }
 
 #[tokio::test]
-#[ignore = "BYPASS §8.17: new-format envelope accepted at a different key with attacker-chosen state"]
+/// ⚠️ RETAINED AS THE RECORD OF THE REFUSAL — read its history before "fixing" it.
+///
+/// **BEFORE the fix** this test was the evidence for §8.17: the legitimate frame
+/// was ACCEPTED and the transplant was ALSO ACCEPTED at a different key with a
+/// `9e15` state. That second assertion failing was the bypass.
+///
+/// **AFTER the fix** (`src/message.rs`, the `{m,s}` arm now `return Err(..)`s in
+/// signed space) BOTH frames are rejected, so the test's premise — "legit in,
+/// transplant out" — no longer describes the system. Keeping the old assertions
+/// green would require un-fixing the bypass; deleting it would erase the proof.
+///
+/// It still asserts the property that IS true: **new-format carries no authority
+/// in signed space, at any key or state.** The `assert!` on the legit frame is
+/// inverted deliberately, with this comment as the reason.
 async fn c1b_new_format_state_and_key_transplant() {
     let a = sea::generate_pair().await.unwrap();
     let soul = format!("~{}", a.pub_key);
     let data = json!({ "hello": "world" });
     let env = new_child(&a, &data).await;
-    println!("\n== C1b new-format transplant ==");
+    println!("\n== C1b new-format is refused in signed space (post-fix) ==");
     let legit = frame(&soul, &soul, vec![("k", json!(1000.0))], vec![("k", env.clone())]);
     let lv = show("c1b legit", &legit, false);
     let evil = frame(&soul, &soul, vec![("victimkey", json!(9.0e15))], vec![("victimkey", env)]);
     let ev = show("c1b transplant", &evil, false);
+    // The fix's whole point: an unbound signature is refused REGARDLESS of the
+    // location it claims, so the legit case cannot be "more allowed" than the
+    // transplant. Asserting ACCEPTED here would be asserting the bypass.
     assert!(
-        lv.starts_with("ACCEPTED"),
-        "the legit new-format frame was rejected, so the transplant test proves nothing: {lv}"
+        lv.starts_with("REJECTED"),
+        "post-fix, a new-format frame must be REFUSED in signed space even at a \
+         legitimate key — if this is ACCEPTED the refusal regressed: {lv}"
     );
     assert!(
         ev.starts_with("REJECTED"),
@@ -361,7 +386,6 @@ async fn c9_duplicate_json_keys() {
 // reachable without ever holding the owner's private key.
 // ═══════════════════════════════════════════════════════════════════════
 #[tokio::test]
-#[ignore = "BYPASS §8.17: an owner-signed {m,s} certificate replanted as a child value"]
 async fn c10_owner_signed_cert_blob_replanted_as_child_value() {
     let owner = sea::generate_pair().await.unwrap();
     let soul = format!("~{}", owner.pub_key);
@@ -436,7 +460,6 @@ async fn c12_new_format_object_m_transplant() {
 // the signature binds neither soul, key, nor state.
 // ═══════════════════════════════════════════════════════════════════════
 #[tokio::test]
-#[ignore = "BYPASS §8.17: one captured blob plants into every signed soul of the same owner"]
 async fn c13_soul_is_unbound_too() {
     let owner = sea::generate_pair().await.unwrap();
     println!("\n== C13 soul freedom (same owner, different soul) ==");
