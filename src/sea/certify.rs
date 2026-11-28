@@ -417,7 +417,11 @@ mod wb_divergence {
             "wb": "~blocklist",
         });
 
-        let signed = certify(&authority, &[subject.pub_key.clone()], Some(&policies))
+        let signed = certify(
+            &authority,
+            std::slice::from_ref(&subject.pub_key),
+            Some(&policies),
+        )
             .await
             .unwrap();
 

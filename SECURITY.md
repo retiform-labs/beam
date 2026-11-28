@@ -69,19 +69,22 @@ ACL prevents an unauthorized write from existing anywhere.
 
 ## Fixed since 0.19.2 — unreleased; upgrade once a release carrying these lands
 
-**Check whether your version has this by looking for `SoulSpace` in
-`src/message.rs`, and for the rejection of a node carrying no `_`/`>` metadata in
-`verify_sig`.** If `SoulSpace` is absent, your build has the signed-space
-bypass below. If the metadata rejection is absent, your build accepts unsigned
-writes into signed space whenever the frame omits `_`/`>`.
+**Check whether your version has this by looking for THREE things in
+`src/message.rs`:** `SoulSpace`; the rejection of a node carrying no `_`/`>`
+metadata in `verify_sig`; and the string `no envelope fields` (the rejection of
+a signed-space value that parses as an object with neither `{m,s}` nor `{: ,~}`).
+All three are the same bypass class — the signed-space gate accepting a frame it
+did not verify — reached through three different value shapes.
 
-⚠️ **The second check is the one people will miss.** It is a single early
-return, it carries no function name of its own, and it was present in every
-build before 2026-11-28 — including builds that had already been upgraded for
-the `SoulSpace` bypass.
+⚠️ **The second and third checks are the ones people will miss.** Neither names
+a function; both are single edits inside `verify_sig`, and both were present in
+every build before 2026-11-28 — **including builds already upgraded for the
+`SoulSpace` bypass.** A build can be fixed against one shape and still be open
+against the next.
 
 - **A frame with no `_`/`>` metadata was accepted into signed space.** An
-  authentication bypass, and the last one on this path. `verify_sig` returned
+  authentication bypass — the third of four found on this path, not the last;
+  see the entry below it. `verify_sig` returned
   `Ok(())` when a node carried no timestamps, justified by a comment claiming
   Gun *"tolerates missing metadata in relay messages."* Gun does not: it errors
   the whole message at `gun.js:335`/`:337` and errors per key at `:350`. Because
@@ -93,9 +96,23 @@ the `SoulSpace` bypass.
   A public-space control test pins the other direction, so a blanket rejection
   cannot pass in its place.
 
-Five defects are listed below. The first three were found by measuring against
-a real Gun.js peer rather than by reading its source; the newest one (above)
-was found by attacking the verification path directly. Three of the five were
+- **A string that encodes an object was accepted unverified in signed space.**
+  The fourth half of the same bypass, found the same day, one value shape over.
+  A child value that IS a string, DOES parse as JSON, IS an object, but carries
+  neither `{m,s}` nor `{: ,~}`, reached a `continue` whose comment read *"it's
+  not a signed envelope, just relay data"* — true in public space, false inside
+  a loop that only ever runs for a `>`-claimed child in signed space.
+  **MEASURED as accepted before the fix**, with an attacker-chosen inner payload.
+  Gun rejects the shape (`SEA.pack` finds no `~`, hands the raw put to
+  `SEA.verify`, which throws and surfaces as `no("Unverified data.")`).
+  ⚠️ Gun's side is derived by reading, not executed; the BEAM side was measured.
+  The fix turns the `continue` into a rejection, with a positive control proving
+  a genuine envelope is still accepted — otherwise a reject-every-string patch
+  would pass every test in the set.
+
+Six defects are listed below. The first three were found by measuring against a
+real Gun.js peer rather than by reading its source; the two newest (above) were
+found by attacking the verification path directly. Four of the six were
 authentication or availability failures, and all are worth understanding even
 after upgrading:
 
