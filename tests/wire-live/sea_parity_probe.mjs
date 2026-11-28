@@ -46,8 +46,11 @@
  *
  * `m_text` is the EXACT byte string Gun hashed, and it is NOT `JSON.stringify(m)`.
  * `gun/sea/sha256.js` does `var t = (typeof d == 'string') ? d : await shim.stringify(d)`,
- * and `shim.stringify` is overridden by `gun/lib/ison.js` (and `yson.js`) with a
- * **DEEP key-sorting** stringifier. So for an object payload Gun hashes the
+ * and `shim.stringify` delegates to `JSON.stringifyAsync`, which `gun/lib/yson.js:200`
+ * overrides (`Object.keys(data).sort()`) with a **DEEP key-sorting** stringifier.
+ * ⚠️ It is `yson.js`, NOT `ison.js`: `lib/ison.js` contains zero occurrences of
+ * `.sort` (measured on both this vendored tree and the `gun-js` checkout).
+ * So for an object payload Gun hashes the
  * alphabetically-sorted form at EVERY level, not the insertion-ordered form.
  *
  * Measured on v0.2020.1241: for `{z:1, a:{y:2,b:3}, m:[{q:1,p:2}]}`,
@@ -56,9 +59,17 @@
  * Those are different bytes, so a different SHA-256, so a different signature.
  *
  * BEAM's `serde_json` uses `BTreeMap` (no `preserve_order` feature), which is
- * ALSO deep-alphabetical — so the two implementations genuinely agree. Feeding
- * BEAM `JSON.stringify(m)` instead would hand it bytes Gun never signed and
- * fail the verification for a reason that has nothing to do with cryptography.
+ * ALSO deep-alphabetical — so on this build the two genuinely agree.
+ *
+ * ⚠️ **THIS PROBE IS A NODE-BUILD PROBE, AND `m_text` IS WHY.** It loads
+ * `gun/index.js`, which pulls in `gun/lib/yson.js`; a browser page loading only
+ * `gun.js` gets `sea/shim.js`'s PLAIN `JSON.stringify` fallback and signs
+ * INSERTION order instead. Because this helper hashes through the sorted
+ * `shim.stringify`, every `m_text` it emits is alphabetical regardless — which
+ * made `direction_h` unable to see the browser case at all. That gap is what
+ * §8.3 fell into twice. `fixtures/cert_sign_order.json` carries one real
+ * certificate from each configuration for that reason; see `direction_i` in
+ * `tests/sea_cross_impl_parity.rs`.
  */
 import { readFileSync } from 'node:fs';
 import { webcrypto } from 'node:crypto';

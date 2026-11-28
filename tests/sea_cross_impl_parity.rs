@@ -673,17 +673,22 @@ async fn direction_d_reordered_cert_m_rejected_by_beam() {
     // re-serialisation would reorder the keys and prove the raw verifier is
     // load-bearing.
     //
-    // It does not. `gun/sea/certify.js` does build the object in insertion
-    // order, but it then hands it to `SEA.sign`, which does
+    // On the NODE build it does not. `gun/sea/certify.js` builds the object in
+    // insertion order, but then hands it to `SEA.sign`, which does
     // `S.parse(data)` -> `sha(json)` -> and `gun/sea/sha256.js` routes a
-    // non-string through `shim.stringify`, which `gun/lib/yson.js:200` overrides
-    // with a DEEP KEY-SORTING stringifier. So the bytes gun signs are ALREADY
-    // alphabetical, and `serde_json`'s output is byte-identical to them.
+    // non-string through `shim.stringify`. `gun/index.js` pulls in
+    // `gun/lib/yson.js`, which overrides `JSON.stringifyAsync` with a DEEP
+    // KEY-SORTING stringifier, so on THAT build the bytes gun signs are
+    // already alphabetical and `serde_json`'s output is byte-identical.
     //
-    // The consequence is worth stating plainly because it is the opposite of the
-    // worry: the two implementations agree BECAUSE both sort, not by luck. Any
-    // *other* reordering (the wire carrying some third order) would still be
-    // rejected -- which is what the two assertions below prove instead.
+    // ⚠️ THAT IS THE NODE BUILD ONLY, and generalising it to "gun" is the error
+    // §8.3 made. A bundle without yson (the browser `gun.js`) signs INSERTION
+    // order, which `serde_json` cannot reproduce. Direction I carries fixtures
+    // for both; this assertion still pins that this probe's `m_text` -- which
+    // goes through `shim.stringify`, the sorted variant -- is alphabetical.
+    //
+    // Any *other* reordering (the wire carrying some third order) would still
+    // be rejected -- which is what the two assertions below prove instead.
     let parsed: Value = serde_json::from_str(&m_text).expect("cert m parses");
     let reserialised = serde_json::to_string(&parsed).expect("re-serialize");
     assert_eq!(
@@ -1165,16 +1170,29 @@ async fn direction_g_signed_space_verdicts_match_gun() {
 }
 
 // ---------------------------------------------------------------------------
-// Direction H -- DOES THE LOSSY CERTIFICATE PATH MATCH WHAT GUN SIGNS?
+// Direction H -- the lossy certificate path, on the NODE gun build only
 // ---------------------------------------------------------------------------
 //
-// `docs/gun-parity-divergences.md` §8.3 claimed that `verify_trust` rejects a
-// real gun certificate carrying two or more of `r`/`w`/`rb`/`wb`, because gun
-// writes the cert keys in insertion order `{c,e,r,w,rb,wb}` while `serde_json`
-// re-serialises them alphabetically `{c,e,r,rb,w,wb}`.
+// ⚠️ READ DIRECTION I FIRST. This test is SOUND but it only ever exercises ONE
+// of gun's two signing configurations, and reading its green as "the lossy path
+// is fine" is the exact error §8.3 made twice.
 //
-// That premise was taken on faith for four laps. It is FALSE, and this test is
-// the measurement that settles it. The chain, each link measured:
+// What this test does prove, and it is worth keeping: on the Node build
+// (`gun/index.js`, which pulls in `gun/lib/yson.js`), the lossy path accepts a
+// real certificate in both the flat `{c,e,r,w,rb,wb}` and nested-`w` shapes.
+//
+// Why it cannot prove more: its probe helper `envelopeText` hashes through
+// `shim.stringify`, which is the SORTED variant. Every `m_text` this file has
+// ever received is therefore alphabetical, whichever gun configuration produced
+// it. Direction I carries committed fixtures for both configurations and is the
+// test that settles the browser case.
+//
+// Original framing, kept because it is why the test exists:
+// `docs/gun-parity-divergences.md` §8.3 claimed `verify_trust` rejects a real
+// gun certificate carrying two or more of `r`/`w`/`rb`/`wb`, because gun writes
+// the cert keys in insertion order `{c,e,r,w,rb,wb}` while `serde_json`
+// re-serialises them alphabetically `{c,e,r,rb,w,wb}`. The chain, each link
+// measured:
 //
 //   1. `gun/sea/certify.js` DOES build the payload in insertion order and
 //      `JSON.stringify`s it -- so the *string handed to `SEA.sign`* is
@@ -1189,8 +1207,11 @@ async fn direction_g_signed_space_verdicts_match_gun() {
 //      `{z:1, a:{y:2,b:3}, m:[{q:1,p:2}]}`, both insertion orders produce
 //      `{"a":{"b":3,"y":2},"m":[{"p":2,"q":1}],"z":1}`.
 //
-//   ⇒ Gun's signed bytes are ALPHABETICAL. `serde_json`'s are alphabetical.
-//     They agree BECAUSE BOTH SORT, not by luck.
+//   ⇒ On the NODE build, gun's signed bytes are ALPHABETICAL and `serde_json`'s
+//     are alphabetical, so they agree BECAUSE BOTH SORT.
+//     ⚠️ This is a statement about `gun/index.js` + yson. It is NOT a statement
+//     about "gun": see Direction I, where a build without yson signs INSERTION
+//     order and the lossy path rejects it.
 //
 // ⚠️ TWO CORRECTIONS TO EARLIER RECORDS, both found writing this test:
 //   - The deep-sorting override is `gun/lib/yson.js:200`, NOT `gun/lib/ison.js`.
