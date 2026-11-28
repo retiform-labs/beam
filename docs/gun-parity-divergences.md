@@ -899,10 +899,15 @@ node refuses them. BEAM's interop gap with Gun is therefore *upstream* of signat
 (`sea/index.js:137`, `msg.put[':'] = {':': …, '~': data.s}`) converts before transmitting, and the frame
 was **executed, not read** — the earlier source read of that line is now confirmed by observation.
 
-`<CONTROL>` **Re-measured 2026-11-28 15:58 ET with a DISCRIMINATING design** — every probe writes to a
-**freshly-minted soul**, and read-backs go through a **separate peer connected only over the relay**. The
-first version of this table was non-discriminating: several cells recorded a value that was *already
-present*, so "accepted" and "silently dropped" were indistinguishable. Those cells are replaced below.
+`<CONTROL>` **FINAL RE-MEASUREMENT 2026-11-28 18:15 ET — on PRISTINE gun and a STOCK relay.**
+⚠️ **Two provenance corrections first, both found by adversarial review:** (1) the local
+`tests/wire-live/node_modules/gun/gun.js` had been carrying two `console.error` taps I added for logging,
+so it was NOT pristine — it has been restored to the published tarball, **md5
+`db548064752ad5bfad44fc698c0f5fbb`**, verified. (2) the earlier relay carried a `root.on('get')` handler
+so read-backs worked; the final run uses a **stock relay** (`Gun({web: <plain http.Server>, …,
+axe:false, multicast:false})`) with **storage read directly from `gun._.root.graph[soul][key]`
+in-process** — not a wire read-back, so it cannot be satisfied by a value that was already there.
+Artifact: `/tmp/wp/final3.out`. Every probe writes to a **freshly-minted soul**.
 
 | # | payload | stored at a fresh location | wire error |
 |---|---|---|---|
@@ -921,6 +926,37 @@ mean *"relocation refused"* rather than *"invalid value"*: the genuine old-forma
 **exact original location is ACCEPTED with no error** (`C1`), while the same frame replayed there with
 `>` advanced by 1000 ms is **REFUSED** with `"Unverified data."` (`C2`) — which also proves `>` is among
 the signed bytes.
+
+**ISOLATION MATRIX — what the old-format signature actually binds (measured 18:15 ET).** Starting from the
+genuine frame, change ONE thing at a time and replay at its own location:
+
+| change | stored | wire error |
+|---|---|---|
+| nothing (identical replay) | present | none |
+| `>` advanced by 1000 ms | present (from the prior replay) | **`"Unverified data."`** |
+| key changed, soul unchanged | **ABSENT** | **`"Unverified data."`** |
+| soul changed, key unchanged | **ABSENT** | **`"Unverified data."`** |
+
+⇒ **The old-format envelope binds soul, key AND state.** ⚠️ **The state-shift row's read-back is
+NON-INFORMATIVE** — the identical replay immediately before it had already stored that value at that
+location — **so for that row the ERROR is the signal, not the stored state.** Stated explicitly because
+this is exactly the non-discriminating-read-back class this document exists to catch.
+
+**THE SHAPE OF `m` DECIDES WHETHER IT VERIFIES AT ALL (measured with an accepted control, artifact
+`/tmp/wp/objm2.out`).** ⚠️ **A first attempt at this probe was VOID — all three cases failed, including the
+control, because the `m` presented was not the content that had been signed. The control is what caught
+it; a failing control means no result.**
+
+| `m` signed as | result |
+|---|---|
+| a scalar string | **ACCEPTED** (control, same run) |
+| a JS object | **REFUSED** `"Unverified data."` |
+| the JSON **text** of an object | **REFUSED** `"Unverified data."` |
+
+⇒ **`fall_verify` hashes `TextEncoder().encode(await S.parse(json.m))`; an object coerces to the literal
+string `"[object Object]` and the hash can never match.** That is why object-`m` is refused — **and it is
+why BEAM's `{ct,iv,s}`-stringified-as-`m` writes are invisible to Gun peers entirely.** This is the
+mechanism behind consequence ② below, now measured rather than inferred.
 
 **What this means for the report, stated at its measured size and no larger.**
 
