@@ -886,6 +886,58 @@ Measured directly and confirmed by re-running the coercion in isolation.
 secret writes never reach a Gun peer at all.** Their `m` is object-JSON-text, so a real Gun
 node refuses them. BEAM's interop gap with Gun is therefore *upstream* of signature binding.
 
+#### ⭐ NEWLY MEASURED 2026-11-28 12:25 ET — GUN'S OWN WRITER EMITS OLD-FORMAT, so `{m,s}` is not a Gun wire format
+
+**This answers the question §8.17 left open** (“what does a real authenticated Gun writer emit on the wire?”) and it **narrows the finding's scope**. Measured by tapping the raw WebSocket ingress (`mesh.hear`, `gun.js:1399`) on a live Gun v0.2020.1241 relay, with a real authenticated `gun.user()` writing to its own graph:
+
+```
+[GUN-HEAR-PUT] {"put":{"~<pub>":{"_":{"#":"~<pub>",">":{"wireprobe":1795886383462}},
+               "wireprobe":"{\":\":\"SCALAR-WIRE-TEST-2\",\"~\":\"2dulGb...==\"}"}}}
+```
+
+**The value on the wire is the OLD format `{':','~'}`, serialised as a JSON string.** Gun's writer path
+(`sea/index.js:137`, `msg.put[':'] = {':': …, '~': data.s}`) converts before transmitting, and the frame
+was **executed, not read** — the earlier source read of that line is now confirmed by observation.
+
+`<CONTROL>` Same day, same relay, four payload shapes through `putRaw` + a fresh-peer read-back:
+
+| payload shape | accepted at its own key | accepted after **transplant to a different key / soul** | wire error |
+|---|---|---|---|
+| Gun's own writer output, old-format `{':','~'}` | **YES** | **NO** — `err: "Unverified data."` | rejects |
+| new-format `{m,s}`, **scalar** `m` | **YES** | **YES** (both other-key and other-soul) | none |
+| new-format `{m,s}`, **object** `m` (**BEAM's** grant/secret shape) | **NO** | n/a — refused on arrival | `err: "Unverified data."` |
+| old-format, **state forced to `9e15`** | n/a | a subsequent legitimate write **still won** | none |
+
+**What this means for the report, stated at its measured size and no larger.**
+
+1. **Gun's location-binding works on the path Gun actually emits.** The old-format envelope carries a
+   signature over `{#, ., :, >}` and a transplant of it is rejected. **This is not a Gun ACL hole for
+   Gun-native writes.**
+2. **`{m,s}` is a format BEAM invented, not one Gun produces.** BEAM's fifth bypass was reachable
+   *because* BEAM chose a shape whose signature covers only `m`. **The defect is real, and it is BEAM's.**
+3. **⚠️ The residual Gun-side observation, labelled as observation.** A hostile peer writing raw frames CAN
+   plant a scalar-`m` `{m,s}` value at any location and the relay **accepts and stores it** (the `nfA`/`nfB`/
+   `nfC` rows above). Exploiting that requires a victim to have signed a *scalar* payload and the attacker to
+   have seen the blob; Gun's own writer emits old-format, so such a blob does not arise from ordinary Gun
+   use. **Whether Gun re-propagates an accepted `{m,s}` to other peers was NOT measured this lap** — until
+   it is, do **not** characterise this as a Gun relay vulnerability.
+4. **The `9e15` LWW-hijack claim does NOT reproduce against Gun on the old-format path.** A forced future
+   state was followed by a legitimate write that won. Compare BEAM, where the same move is permanent because
+   nothing bounds the state. **This is itself a divergence worth naming: BEAM has no upper bound on `>`.**
+
+**Why Gun never reaches the `{m,s}` path at all — measured, and it is structural.**
+`SEA.encrypt('…', pair, null, {raw:true})` returns **`{ct, iv, s}`** — there is **no `m` key**. The default
+(storeable) form is the same object inside a `SEA{…}` string. So a Gun secret is never wrapped as
+`{m, s}`; the `s` field is the ciphertext's own proof and the *envelope* is signed by the put frame's
+`{':','~'}` wrapper. **BEAM imitates the encrypt output shape (`{"ct","iv","s"}`) but then signs that
+object's JSON text as `m`, producing a `{m,s}` whose `m` is object-text — a shape Gun's `fall_verify`
+cannot hash.** The divergence is a *composition* error in BEAM, not a lax check in Gun.
+
+**Instrument note for whoever re-runs this.** The first attempt reported all three replays *rejected*,
+including the control — which is how you know the harness is wrong rather than the world: Gun's duplicate
+detector (`dam:"?"`) silently swallows a replayed message id before any signature check. **A falsifier whose
+CONTROL fails is measuring the harness.** Fresh `#` per replay is mandatory.
+
 **Measured consequence (`c1b`, `c10`, `c13`).** Any owner-signed `{m,s}` blob an attacker has
 SEEN can be re-planted as a child value at:
 

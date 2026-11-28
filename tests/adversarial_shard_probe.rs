@@ -9,10 +9,15 @@
 //!   refusal has regressed.
 //! - **`c6` still FAILS** — the `#`-soul classification gap is a SEPARATE defect
 //!   and deliberately not conflated with the bypass.
-//! - **`c1b` is now `#[ignore]`d for a NEW reason** — see its own doc comment. It
-//!   was written to assert that a *legitimate* new-format frame is ACCEPTED and a
-//!   transplant REJECTED. The refusal makes BOTH rejected, so the test's premise
-//!   no longer describes the system; it is retained as the record of what changed.
+//! - **`c1b` RUNS and PASSES, carrying an INVERTED assertion** — corrected
+//!   2026-11-28 12:29 ET after measuring: this header previously said it was
+//!   `#[ignore]`d, which was false; the only `#[ignore]` in the file is `c6`'s.
+//!   It was written to assert that a *legitimate* new-format frame is ACCEPTED
+//!   and a transplant REJECTED. The refusal makes BOTH rejected, so the test's
+//!   premise no longer describes the system; it now asserts the property that IS
+//!   true (refused at any key, any state) and is retained as the record of what
+//!   changed. Keeping the OLD assertions green would have required un-fixing the
+//!   bypass.
 //! - The other 12 pass — the four previously-fixed classes still hold.
 //!
 //! ⚠️ `c13` carried NO ASSERTION when it was first written — it printed and

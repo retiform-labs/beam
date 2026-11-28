@@ -834,6 +834,28 @@ async fn direction_f2_gun_encrypts_beam_decrypts() {
         "payload": {"kind": "object", "value": payload},
     }));
 
+    // ⭐ STRUCTURAL PIN (2026-11-28): gun's encrypt output has NO `m` field.
+    //
+    // This is what makes Gun's own secret writes immune to the class of defect
+    // in `gun-parity-divergences.md` §8.17, and it is the fact the `{m,s}`
+    // analysis rests on. `sea/encrypt.js` emits `{ct, iv, s}`; the *envelope*
+    // is signed later by the put frame's `{':','~'}` wrapper, which binds
+    // soul/key/state. BEAM instead takes this `{ct,iv,s}` object, stringifies
+    // it, and signs THAT as `m` — producing `{m,s}` whose `m` is object-text,
+    // a shape gun's `fall_verify` cannot even hash. So the §8.17 divergence is a
+    // composition error on BEAM's side, not a lax check on gun's.
+    //
+    // If gun ever starts putting an `m` into its encrypt output, the reasoning
+    // in §8.17 must be re-derived from scratch. Fail loudly, don't drift.
+    assert!(
+        envelope.get("m").is_none(),
+        "gun's encrypt output now carries an `m` field -- the §8.17 argument that gun          secrets never take the {{m,s}} path no longer holds. Re-derive it before trusting          the divergence write-up. envelope={envelope}"
+    );
+    assert!(
+        envelope.get("ct").is_some() && envelope.get("s").is_some(),
+        "gun's encrypt output is no longer {{ct,iv,s}} -- re-check sea/encrypt.js. envelope={envelope}"
+    );
+
     // Pin gun's actual wire shape so a gun upgrade is a named failure.
     let iv = envelope["iv"].as_str().expect("gun iv");
     let iv_bytes = {
