@@ -1,0 +1,29 @@
+{
+  "name": "sea_soul_prefix_content_tilde_accepted_when_public_allowed",
+  "description": "MEASURED DIVERGENCE (half B, the security-relevant one). The SAME unsigned put to 'abc~def.ghi' is ACCEPTED when allow_public_space=true, which is BEAM's production default (src/node.rs:129). Gun routes this soul to check.pub and REJECTS the unsigned value (measured: enforcement arm returns undefined => 'Unverified data'). So under default config BEAM admits an unsigned write into a soul gun treats as signed space. This fixture documents the CURRENT behaviour; it is a red flag, NOT a correctness claim.",
+  "category": "sea",
+  "input": "{\"put\": {\"abc~def.ghi\": {\"_\": {\"#\": \"abc~def.ghi\", \">\": {\"k\": 1700000000000}}, \"k\": \"plain-unsigned\"}}, \"#\": \"seapfx001\"}",
+  "allow_public_space": true,
+  "expected": {
+    "parses": true,
+    "kind": "Put",
+    "souls": [
+      "abc~def.ghi"
+    ],
+    "fields": {
+      "abc~def.ghi": [
+        "k"
+      ]
+    },
+    "values": {
+      "abc~def.ghi": {
+        "k": "plain-unsigned"
+      }
+    },
+    "timestamps": {
+      "abc~def.ghi": {
+        "k": 1700000000000.0
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "sea_real_gun_signed_pub_put",
+  "description": "A REAL gun v0.2020.1241 signature on a ~pub soul. Signed over {'#','.',':':'Alice','>':TS_NUMBER} with SEA.sign(...,{raw:1}); wire value is the envelope string {\":\"payload,\"~\":sig} inside node-data. Signature is bound to soul+key+timestamp so it cannot be replayed elsewhere. ASSERTS BEAM verify_sig ACCEPTS a genuine gun signature. owner_pub=BMTFdN2XdHnrnV_FZ0dElCYCCpPn8ROPEaa2lc5jOgs.hZf6F_MqHcgtcmD3w4KgoW4lfvWlb6EnQywp46oL8NM",
+  "category": "sea",
+  "input": "{\"put\": {\"~BMTFdN2XdHnrnV_FZ0dElCYCCpPn8ROPEaa2lc5jOgs.hZf6F_MqHcgtcmD3w4KgoW4lfvWlb6EnQywp46oL8NM\": {\"_\": {\"#\": \"~BMTFdN2XdHnrnV_FZ0dElCYCCpPn8ROPEaa2lc5jOgs.hZf6F_MqHcgtcmD3w4KgoW4lfvWlb6EnQywp46oL8NM\", \">\": {\"name\": 1700000000000}}, \"name\": \"{\\\":\\\":\\\"Alice\\\",\\\"~\\\":\\\"Wlr7H3yOsSugwkiCJ0juBKU2YauXefVWu+mImWeA4UvsZdOvZ69V20698Qu5jm3VUo8xXSR59s9O5oaDln+RaA==\\\"}\"}}, \"#\": \"seasea_real_gun\"}",
+  "allow_public_space": false,
+  "expected": {
+    "parses": true,
+    "kind": "Put",
+    "souls": [
+      "~BMTFdN2XdHnrnV_FZ0dElCYCCpPn8ROPEaa2lc5jOgs.hZf6F_MqHcgtcmD3w4KgoW4lfvWlb6EnQywp46oL8NM"
+    ],
+    "fields": {
+      "~BMTFdN2XdHnrnV_FZ0dElCYCCpPn8ROPEaa2lc5jOgs.hZf6F_MqHcgtcmD3w4KgoW4lfvWlb6EnQywp46oL8NM": [
+        "name"
+      ]
+    },
+    "timestamps": {
+      "~BMTFdN2XdHnrnV_FZ0dElCYCCpPn8ROPEaa2lc5jOgs.hZf6F_MqHcgtcmD3w4KgoW4lfvWlb6EnQywp46oL8NM": {
+        "name": 1700000000000.0
+      }
+    }
+  }
+}

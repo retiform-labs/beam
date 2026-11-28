@@ -1,0 +1,24 @@
+{
+  "name": "sea_real_gun_certified_put",
+  "description": "A REAL gun certificate-granted put. Owner issued SEA.certify([writer], {write:'name'}) and the WRITER signed the put. The value envelope carries '*':writer_pub and '+':{m:{c,s}}. MEASURED: gun COLLAPSES a 1-element certificant array to a BARE STRING (cert.m.c is a string, not ['...']) and the write policy is likewise a bare string. owner_pub=IEolgLyEg6iSnLRQxyTeLuVKLRQ5q9JdXGYnOpQ8g28.rAs2HyDogQ22BuW_wvdui7x97hq-k5pfMsyuxL0HqFc writer_pub=N_Exgp2zYKO1LLnJIzx7IMeqUfepGkT8Pu9QXN5Rp6s.VXu9sOR7aAb91qvVGiM8No1aQQc_R7TjcWnbv0JICw8",
+  "category": "sea",
+  "input": "{\"put\": {\"~IEolgLyEg6iSnLRQxyTeLuVKLRQ5q9JdXGYnOpQ8g28.rAs2HyDogQ22BuW_wvdui7x97hq-k5pfMsyuxL0HqFc\": {\"_\": {\"#\": \"~IEolgLyEg6iSnLRQxyTeLuVKLRQ5q9JdXGYnOpQ8g28.rAs2HyDogQ22BuW_wvdui7x97hq-k5pfMsyuxL0HqFc\", \">\": {\"name\": 1700000000000}}, \"name\": \"{\\\":\\\":\\\"granted-value\\\",\\\"~\\\":\\\"L/bqCYffv/xP4LzhbqtjZAgpQOFnJxHXSh4yW+H4oR54oWNeTaHxrlfusOgJ9FW8AAUJopq1jDrRkuZXCUfsIQ==\\\",\\\"*\\\":\\\"N_Exgp2zYKO1LLnJIzx7IMeqUfepGkT8Pu9QXN5Rp6s.VXu9sOR7aAb91qvVGiM8No1aQQc_R7TjcWnbv0JICw8\\\",\\\"+\\\":{\\\"m\\\":{\\\"c\\\":\\\"N_Exgp2zYKO1LLnJIzx7IMeqUfepGkT8Pu9QXN5Rp6s.VXu9sOR7aAb91qvVGiM8No1aQQc_R7TjcWnbv0JICw8\\\",\\\"w\\\":\\\"name\\\"},\\\"s\\\":\\\"FOJ1i0Y0HFdh0l13aKzdKKDnOn0it0QIGqZdmmDC9T2pNYfCKgpda1KRTMWZioYFntOfILo2ngWk8XLO6q/MZA==\\\"}}\"}}, \"#\": \"seacert001\"}",
+  "allow_public_space": false,
+  "expected": {
+    "parses": true,
+    "kind": "Put",
+    "souls": [
+      "~IEolgLyEg6iSnLRQxyTeLuVKLRQ5q9JdXGYnOpQ8g28.rAs2HyDogQ22BuW_wvdui7x97hq-k5pfMsyuxL0HqFc"
+    ],
+    "fields": {
+      "~IEolgLyEg6iSnLRQxyTeLuVKLRQ5q9JdXGYnOpQ8g28.rAs2HyDogQ22BuW_wvdui7x97hq-k5pfMsyuxL0HqFc": [
+        "name"
+      ]
+    },
+    "timestamps": {
+      "~IEolgLyEg6iSnLRQxyTeLuVKLRQ5q9JdXGYnOpQ8g28.rAs2HyDogQ22BuW_wvdui7x97hq-k5pfMsyuxL0HqFc": {
+        "name": 1700000000000.0
+      }
+    }
+  }
+}

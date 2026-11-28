@@ -1,0 +1,29 @@
+{
+  "name": "sea_alias_registry_beam_skips_whole_node",
+  "description": "MEASURED BEAM behaviour (src/message.rs:722-725): inside verify_sig, `if first_seg.starts_with(\"~@\") { return Ok(()) }` \u2014 an EARLY RETURN, not a continue, so it accepts the whole node and aborts verification of every remaining child of that node. This fixture pins that BEAM accepts a '~@'-prefixed node REGARDLESS of its content (the value here is a plain string, NOT a valid self-link). GUN DOES NOT SKIP: sea/index.js:51-56 routes '~@' to check.alias and '~@*' to check.pubs, both of which VALIDATE that the value is a link equal to itself ('~@'+key for alias, key for pubs) and REJECT otherwise (measured). So BEAM is strictly MORE PERMISSIVE than gun here. Reported, not fixed.",
+  "category": "sea",
+  "input": "{\"put\": {\"~@alias\": {\"_\": {\"#\": \"~@alias\", \">\": {\"someone\": 1700000000000}}, \"someone\": \"not-a-link-at-all\"}}, \"#\": \"seaalias001\"}",
+  "allow_public_space": false,
+  "expected": {
+    "parses": true,
+    "kind": "Put",
+    "souls": [
+      "~@alias"
+    ],
+    "fields": {
+      "~@alias": [
+        "someone"
+      ]
+    },
+    "values": {
+      "~@alias": {
+        "someone": "not-a-link-at-all"
+      }
+    },
+    "timestamps": {
+      "~@alias": {
+        "someone": 1700000000000.0
+      }
+    }
+  }
+}

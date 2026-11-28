@@ -1,0 +1,11 @@
+{
+  "name": "sea_soul_prefix_content_tilde_rejected_as_public",
+  "description": "MEASURED DIVERGENCE (half A). Gun's SEA.opt.pub does soul.split('~')[1], so a '~' ANYWHERE marks signed space: measured OPT_PUB('abc~def.ghi')='def.ghi' and gun's enforcement arm REJECTS an unsigned value there. BEAM gates on node_id.chars().next()=='~' (src/message.rs:978-990), so it classifies 'abc~def.ghi' as PUBLIC space. This fixture pins that classification: with allow_public_space=false BEAM rejects it as 'public space writes not allowed' \u2014 i.e. it took the public branch. See the paired _accepted fixture for the security consequence.",
+  "category": "sea",
+  "input": "{\"put\": {\"abc~def.ghi\": {\"_\": {\"#\": \"abc~def.ghi\", \">\": {\"k\": 1700000000000}}, \"k\": \"plain-unsigned\"}}, \"#\": \"seapfx001\"}",
+  "allow_public_space": false,
+  "expected": {
+    "parses": false,
+    "error": "public space writes not allowed"
+  }
+}
