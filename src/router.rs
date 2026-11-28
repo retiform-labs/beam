@@ -1430,15 +1430,20 @@ impl Router {
                 // would never converge.
                 let cached = self.ham_cache.get(soul).and_then(|inner| inner.get(key));
 
+                // The SAME tie-break the storage adapters use, so the HAM
+                // pre-filter and the persistence merge can never disagree
+                // about which of two writes survives. `Keep` here means the
+                // incumbent (cached) value stands, i.e. the incoming write is
+                // stale — either older, or equal-and-not-greater in encoding.
                 let is_stale = match cached {
                     None => false,
                     Some((cached_at, cached_val)) => {
-                        node_data.updated_at < *cached_at
-                            || (node_data.updated_at == *cached_at
-                                && crate::message::gun_wire_json_cmp(
-                                    &node_data.value,
-                                    cached_val,
-                                ) != std::cmp::Ordering::Greater)
+                        crate::lww::resolve_values(
+                            cached_val,
+                            *cached_at,
+                            &node_data.value,
+                            node_data.updated_at,
+                        ) == crate::lww::LwwOutcome::Keep
                     }
                 };
 

@@ -52,7 +52,7 @@
 //!
 //! Same LWW (last-write-wins) per child as redb/persy: for each child,
 //! the incoming `updated_at` is compared to the existing one. If
-//! `incoming.updated_at >= existing.updated_at`, the child is overwritten.
+//! See [`crate::lww`] for the shared tie-break.
 //!
 //! # Feature Gate
 //!
@@ -322,10 +322,12 @@ impl FjallStorage {
 
             // LWW merge: newer updated_at wins per child.
             for (child_id, child_data) in update_data {
-                let should_write = !matches!(
-                    children_for_node.get(child_id),
-                    Some(existing) if existing.updated_at > child_data.updated_at
-                );
+                // One shared tie-break for every adapter: newer timestamp
+                // wins; on an equal timestamp the lexicographically greater
+                // wire encoding wins (Gun.js's HAM rule). See crate::lww.
+                let should_write = children_for_node
+                    .get(child_id)
+                    .is_none_or(|existing| crate::lww::should_replace(existing, child_data));
 
                 if should_write {
                     children_for_node.insert(child_id.clone(), child_data.clone());
@@ -392,10 +394,10 @@ impl FjallStorage {
 
                 // LWW merge.
                 for (child_id, child_data) in update_data {
-                    let should_write = !matches!(
-                        children_for_node.get(child_id),
-                        Some(existing) if existing.updated_at > child_data.updated_at
-                    );
+                    // Shared tie-break — see crate::lww.
+                    let should_write = children_for_node
+                        .get(child_id)
+                        .is_none_or(|existing| crate::lww::should_replace(existing, child_data));
 
                     if should_write {
                         children_for_node.insert(child_id.clone(), child_data.clone());

@@ -127,11 +127,13 @@ impl MemoryStorage {
             let mut write = self.store.write();
             if let Some(children) = write.get_mut(node_id) {
                 for (child_id, child_data) in update_data {
-                    if let Some(existing) = children.get(child_id) {
-                        if child_data.updated_at >= existing.updated_at {
-                            children.insert(child_id.clone(), child_data.clone());
-                        }
-                    } else {
+                    // Shared tie-break — newer timestamp wins; on a tie the
+                    // lexicographically greater wire encoding wins. See crate::lww.
+                    let replace = match children.get(child_id) {
+                        Some(existing) => crate::lww::should_replace(existing, child_data),
+                        None => true,
+                    };
+                    if replace {
                         children.insert(child_id.clone(), child_data.clone());
                     }
                 }
@@ -294,6 +296,7 @@ impl Actor for MemoryStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actor::Addr;
 
     #[tokio::test]
     async fn test_memory_storage_new() {
@@ -305,5 +308,72 @@ mod tests {
     async fn test_memory_storage_default() {
         let storage = MemoryStorage::default();
         assert!(storage.store.read().is_empty());
+    }
+
+    // ── LWW through the real merge path (not the pure function) ──────────
+
+    fn data(v: &str, ts: f64) -> NodeData {
+        NodeData {
+            value: Value::Text(v.to_string()),
+            updated_at: ts,
+        }
+    }
+
+    fn put_of(node: &str, key: &str, child: NodeData) -> Put {
+        let mut children = BTreeMap::default();
+        children.insert(key.to_string(), child);
+        let mut nodes = BTreeMap::default();
+        nodes.insert(node.to_string(), children);
+        Put::new(nodes, Some("t".to_string()), Addr::noop())
+    }
+
+    /// The reconciliation on the store's own `apply_put`, not just the
+    /// predicate. Applies the same two equal-timestamp writes in both
+    /// orders to two separate stores and asserts the entries match.
+    ///
+    /// This is the adapter-level convergence falsifier: under the old
+    /// `>=` incoming-wins rule one order produced "a" and the other "b",
+    /// so this test would fail.
+    #[tokio::test]
+    async fn equal_timestamp_ties_converge_across_arrival_orders() {
+        let forward = MemoryStorage::new();
+        forward
+            .apply_put(&put_of("n", "k", data("a", 100.0)))
+            .unwrap();
+        forward
+            .apply_put(&put_of("n", "k", data("b", 100.0)))
+            .unwrap();
+
+        let reverse = MemoryStorage::new();
+        reverse
+            .apply_put(&put_of("n", "k", data("b", 100.0)))
+            .unwrap();
+        reverse
+            .apply_put(&put_of("n", "k", data("a", 100.0)))
+            .unwrap();
+
+        let f = forward.store.read().get("n").unwrap().get("k").cloned();
+        let r = reverse.store.read().get("n").unwrap().get("k").cloned();
+        assert_eq!(f, r, "same two puts in both orders must converge");
+        // Lexicographically greater value wins the tie.
+        assert_eq!(f.unwrap().value, Value::Text("b".to_string()));
+    }
+
+    /// A strictly newer timestamp still wins, whatever it holds.
+    #[tokio::test]
+    async fn newer_timestamp_wins_over_lexicographic_order() {
+        let storage = MemoryStorage::new();
+        storage
+            .apply_put(&put_of("n", "k", data("z", 10.0)))
+            .unwrap();
+        storage
+            .apply_put(&put_of("n", "k", data("a", 11.0)))
+            .unwrap();
+        let stored = storage.store.read().get("n").unwrap().get("k").cloned();
+        assert_eq!(
+            stored.unwrap().value,
+            Value::Text("a".to_string()),
+            "a newer timestamp must beat a lexicographically greater older value"
+        );
     }
 }

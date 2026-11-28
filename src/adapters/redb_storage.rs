@@ -23,7 +23,7 @@
 //! # Conflict Resolution
 //!
 //! For each child, the incoming `updated_at` is compared to the existing one.
-//! If `incoming.updated_at >= existing.updated_at`, the child is overwritten.
+//! See [`crate::lww`] for the shared tie-break.
 //! This implements last-write-wins (LWW) per child.
 //!
 //! # Thread Safety
@@ -221,10 +221,12 @@ impl RedbStorage {
             };
 
             for (child_id, child_data) in update_data {
-                let should_write = !matches!(
-                    children_for_node.get(child_id),
-                    Some(existing) if existing.updated_at > child_data.updated_at
-                );
+                // One shared tie-break for every adapter: newer timestamp
+                // wins; on an equal timestamp the lexicographically greater
+                // wire encoding wins (Gun.js's HAM rule). See crate::lww.
+                let should_write = children_for_node
+                    .get(child_id)
+                    .is_none_or(|existing| crate::lww::should_replace(existing, child_data));
 
                 if should_write {
                     children_for_node.insert(child_id.clone(), child_data.clone());
@@ -636,5 +638,94 @@ mod tests {
                  This hangs drain_until_sentinel forever."
             ),
         }
+    }
+
+    // ── LWW through the real redb merge path ─────────────────────────────
+
+    fn lww_data(v: &str, ts: f64) -> NodeData {
+        NodeData {
+            value: Value::Text(v.to_string()),
+            updated_at: ts,
+        }
+    }
+
+    fn lww_put(node: &str, key: &str, child: NodeData, tag: &str) -> Put {
+        let mut children = BTreeMap::default();
+        children.insert(key.to_string(), child);
+        let mut nodes = BTreeMap::default();
+        nodes.insert(node.to_string(), children);
+        Put::new(nodes, Some(tag.to_string()), crate::actor::Addr::noop())
+    }
+
+    /// Reads one child straight out of the table, bypassing the actor.
+    fn lww_read(storage: &RedbStorage, node: &str, key: &str) -> Option<NodeData> {
+        let rtxn = storage.db.begin_read().unwrap();
+        let table = rtxn.open_table(BEAM_NODES).unwrap();
+        let guard = table.get(node).unwrap()?;
+        let children: Children = postcard::from_bytes(guard.value()).unwrap();
+        children.get(key).cloned()
+    }
+
+    /// The convergence property on the real persistent store: same two
+    /// equal-timestamp puts, both arrival orders, identical final state.
+    #[tokio::test]
+    async fn equal_timestamp_ties_converge_across_arrival_orders() {
+        let fwd = create_test_storage("lww-conv-f");
+        fwd.handle_put_internal(lww_put("n", "k", lww_data("a", 42.0), "p1"))
+            .unwrap();
+        fwd.handle_put_internal(lww_put("n", "k", lww_data("b", 42.0), "p2"))
+            .unwrap();
+        let f = lww_read(&fwd, "n", "k").map(|n| n.value);
+
+        let rev = create_test_storage("lww-conv-r");
+        rev.handle_put_internal(lww_put("n", "k", lww_data("b", 42.0), "p1"))
+            .unwrap();
+        rev.handle_put_internal(lww_put("n", "k", lww_data("a", 42.0), "p2"))
+            .unwrap();
+        let r = lww_read(&rev, "n", "k").map(|n| n.value);
+
+        assert_eq!(f, r, "redb must converge regardless of arrival order");
+        assert_eq!(f, Some(Value::Text("b".to_string())));
+
+        let _ = std::fs::remove_file(&fwd.path);
+        let _ = std::fs::remove_file(&rev.path);
+    }
+
+    /// A strictly newer timestamp beats a lexicographically greater older one.
+    #[tokio::test]
+    async fn newer_timestamp_wins_over_lexicographic_order() {
+        let storage = create_test_storage("lww-ts");
+        storage
+            .handle_put_internal(lww_put("n", "k", lww_data("z", 10.0), "p1"))
+            .unwrap();
+        storage
+            .handle_put_internal(lww_put("n", "k", lww_data("a", 11.0), "p2"))
+            .unwrap();
+        assert_eq!(
+            lww_read(&storage, "n", "k").map(|n| n.value),
+            Some(Value::Text("a".to_string()))
+        );
+        let _ = std::fs::remove_file(&storage.path);
+    }
+
+    /// `_`-prefixed control souls must not reach the table.
+    #[tokio::test]
+    async fn underscore_control_nodes_are_not_persisted() {
+        let storage = create_test_storage("lww-ctrl");
+        storage
+            .handle_put_internal(lww_put("_ack", "x", lww_data("v", 1.0), "p1"))
+            .unwrap();
+        storage
+            .handle_put_internal(lww_put("real", "x", lww_data("v", 1.0), "p2"))
+            .unwrap();
+        assert!(
+            lww_read(&storage, "_ack", "x").is_none(),
+            "the _ack sentinel must not be persisted"
+        );
+        assert!(
+            lww_read(&storage, "real", "x").is_some(),
+            "ordinary user nodes must still be persisted"
+        );
+        let _ = std::fs::remove_file(&storage.path);
     }
 }

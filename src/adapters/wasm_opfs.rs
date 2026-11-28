@@ -267,11 +267,13 @@ impl WasmOpfsStorage {
             let mut write = self.cache.write();
             if let Some(children) = write.get_mut(node_id) {
                 for (child_id, child_data) in update_data {
-                    if let Some(existing) = children.get(child_id) {
-                        if child_data.updated_at >= existing.updated_at {
-                            children.insert(child_id.clone(), child_data.clone());
-                        }
-                    } else {
+                    // Shared tie-break - newer timestamp wins; on a tie the
+                    // lexicographically greater wire encoding wins. See crate::lww.
+                    let replace = match children.get(child_id) {
+                        Some(existing) => crate::lww::should_replace(existing, child_data),
+                        None => true,
+                    };
+                    if replace {
                         children.insert(child_id.clone(), child_data.clone());
                     }
                 }
@@ -352,11 +354,13 @@ impl WasmOpfsStorage {
                 let mut write = self.cache.write();
                 if let Some(children) = write.get_mut(node_id) {
                     for (child_id, child_data) in update_data {
-                        if let Some(existing) = children.get(child_id) {
-                            if child_data.updated_at >= existing.updated_at {
-                                children.insert(child_id.clone(), child_data.clone());
-                            }
-                        } else {
+                        // Shared tie-break - newer timestamp wins; on a tie the
+                        // lexicographically greater wire encoding wins. See crate::lww.
+                        let replace = match children.get(child_id) {
+                            Some(existing) => crate::lww::should_replace(existing, child_data),
+                            None => true,
+                        };
+                        if replace {
                             children.insert(child_id.clone(), child_data.clone());
                         }
                     }
