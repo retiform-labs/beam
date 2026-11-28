@@ -175,6 +175,48 @@ envelope and the certificate are simultaneously present:
   including a **public-space control** (`metadata_less_public_write_is_still_accepted`)
   so a blanket rejection cannot pass in their place.
 
+#### Security — FIXED: a string encoding an object was accepted into signed space
+
+The fourth shape in the same bypass class, found the same day, one value over.
+A child value that **is a string**, **does parse as JSON**, **is an object**,
+but carries **neither `{m,s}` nor `{: ,~}`** reached a `continue` commented
+*"it's not a signed envelope, just relay data"* — a sentence true in public
+space and false inside a loop that only ever runs for a `>`-claimed child of a
+signed soul.
+
+- **MEASURED as accepted** before the fix, including with an attacker-chosen
+  inner payload (`"{\"pwned\":true,\"admin\":true}"`).
+- Gun rejects the shape: `SEA.pack` finds no `~` in the parsed metadata, hands
+  the raw put to `SEA.verify`, which hashes `json.m` (undefined) and throws,
+  surfacing as `no("Unverified data.")`. ⚠️ Gun's side is **derived by reading**
+  two layers, not executed; the BEAM side was measured.
+- **Why five earlier passes missed it:** the fail-closed block directly above
+  enumerates what was measured as closed — plain string, link, number,
+  `key != "pub"`, unparseable, not-an-object. It reads as a complete account of
+  the class and is a complete account of six **members** of it. An enumeration
+  is not a closure.
+- Three tests: the literal fixture, an arbitrary-payload variant (proving the
+  rejection is on the SHAPE, not the content), and **a positive control**
+  (`genuine_signed_envelope_is_still_accepted`) without which a
+  reject-every-string patch would pass both.
+
+- `~@` **alias divergence pinned in both directions**, and a reachability
+  correction that raises its severity: `Node::user()` is **public**
+  (`src/sea/user.rs:297`) and `UserBuilder::create`/`auth` are public, so any
+  downstream consumer of `beamdb` can write an alias today — an earlier record
+  claiming "zero production callers" was wrong. BEAM writes a JSON text blob at
+  `~@`/`<alias>`; Gun writes a `{'#': '~<pub>'}` link at `~@<alias>`. **Every
+  alias BEAM writes is refused by every Gun peer** (`"Alias not same!"`). Not
+  fixed here by choice: the writer, reader and gate must move together and
+  `Node::put` does not sign, so a gate-only fix would break BEAM↔BEAM alias
+  relay, which works today. See `docs/gun-parity-divergences.md` §8.14.
+- `wb` **divergence pinned in both directions**, including the asymmetry that
+  `certify()` copies `wb` into the signed bytes while `parse_certificate`
+  discards it — so a BEAM-issued certificate carries a signed block-list BEAM's
+  own verifier ignores. A `wb`-only cert IS refused, but for `MissingWritePolicy`
+  rather than because of the block; a test asserting only `is_err` would have
+  implied the block was enforced.
+
 - `SECURITY.md` now states what the certificate ACL enforces, what it does
   **not** (no global rejection — the ceiling is per-peer), and the known
   unfixed gaps.
