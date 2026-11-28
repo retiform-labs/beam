@@ -921,9 +921,16 @@ was **executed, not read** — the earlier source read of that line is now confi
    have seen the blob; Gun's own writer emits old-format, so such a blob does not arise from ordinary Gun
    use. **Whether Gun re-propagates an accepted `{m,s}` to other peers was NOT measured this lap** — until
    it is, do **not** characterise this as a Gun relay vulnerability.
-4. **The `9e15` LWW-hijack claim does NOT reproduce against Gun on the old-format path.** A forced future
-   state was followed by a legitimate write that won. Compare BEAM, where the same move is permanent because
-   nothing bounds the state. **This is itself a divergence worth naming: BEAM has no upper bound on `>`.**
+4. **The `9e15` LWW-hijack is DEFERRED by Gun, not prevented — and BEAM does not defer it.** A forced
+   future state was followed by a legitimate write that won *immediately*, which is the measured
+   confirmation of Gun's HAM deferral (`gun.js:369-372`: `if(state > now){ setTimeout(ham, min(state-now,
+   2147483647)); return }`). **The hostile write is not discarded — it is scheduled**, and `9e15` fires in
+   about 24.86 days. So the correct statement is **timing**, not existence: Gun delays the hijack, BEAM
+   applies it at once because nothing bounds `>` in BEAM. **A reader must not take “the legitimate write
+   won” as “Gun is safe” — it is “Gun is slow”.**
+   ⚠️ This distinction is the difference between a real finding and a false all-clear, and it is exactly
+   the class of over-claim this document exists to prevent. Measured this lap: the win was immediate; the
+   scheduled fire was not waited out.
 
 **Why Gun never reaches the `{m,s}` path at all — measured, and it is structural.**
 `SEA.encrypt('…', pair, null, {raw:true})` returns **`{ct, iv, s}`** — there is **no `m` key**. The default
