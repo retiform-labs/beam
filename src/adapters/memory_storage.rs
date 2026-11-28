@@ -123,6 +123,13 @@ impl MemoryStorage {
     /// Applies a put to the in-memory store, returning Ok or an error string.
     fn apply_put(&self, put: &Put) -> Result<(), String> {
         for (node_id, update_data) in put.updated_nodes.iter().rev() {
+            // Skip internal control keys (e.g. _ack, _err, _flushed). These are
+            // protocol sentinels that travel as NODE IDS; persisting one would
+            // materialise mesh machinery as user data. Same guard as redb/fjall/
+            // persy. See crate::lww::is_control_node_id.
+            if crate::lww::is_control_node_id(node_id) {
+                continue;
+            }
             debug!("saving k-v {}: {:?}", node_id, update_data);
             let mut write = self.store.write();
             if let Some(children) = write.get_mut(node_id) {
@@ -374,6 +381,27 @@ mod tests {
             stored.unwrap().value,
             Value::Text("a".to_string()),
             "a newer timestamp must beat a lexicographically greater older value"
+        );
+    }
+
+    /// `_`-prefixed control souls must never be persisted.
+    #[tokio::test]
+    async fn underscore_control_nodes_are_not_persisted() {
+        let storage = MemoryStorage::new();
+        storage
+            .apply_put(&put_of("_ack", "x", data("v", 1.0)))
+            .unwrap();
+        storage
+            .apply_put(&put_of("real", "x", data("v", 1.0)))
+            .unwrap();
+        let store = storage.store.read();
+        assert!(
+            !store.contains_key("_ack"),
+            "the _ack sentinel must not be stored as a graph node"
+        );
+        assert!(
+            store.contains_key("real"),
+            "ordinary user nodes must still be stored"
         );
     }
 }

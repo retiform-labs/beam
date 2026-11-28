@@ -264,6 +264,14 @@ impl WasmOpfsStorage {
     fn handle_put(&mut self, put: Put, ctx: &ActorContext) {
         // Apply to cache first (synchronous, fast path)
         for (node_id, update_data) in put.updated_nodes.iter().rev() {
+            // Skip internal control keys (e.g. _ack, _err, _flushed).
+            // These are protocol sentinels that travel as NODE IDS;
+            // persisting one would materialise mesh machinery as
+            // user data. Same guard as redb/fjall/persy.
+            // See crate::lww::is_control_node_id.
+            if crate::lww::is_control_node_id(node_id) {
+                continue;
+            }
             let mut write = self.cache.write();
             if let Some(children) = write.get_mut(node_id) {
                 for (child_id, child_data) in update_data {
@@ -351,6 +359,14 @@ impl WasmOpfsStorage {
         // Apply all puts to cache
         for put in batch.puts.iter() {
             for (node_id, update_data) in put.updated_nodes.iter().rev() {
+                // Skip internal control keys (e.g. _ack, _err, _flushed).
+                // These are protocol sentinels that travel as NODE IDS;
+                // persisting one would materialise mesh machinery as
+                // user data. Same guard as redb/fjall/persy.
+                // See crate::lww::is_control_node_id.
+                if crate::lww::is_control_node_id(node_id) {
+                    continue;
+                }
                 let mut write = self.cache.write();
                 if let Some(children) = write.get_mut(node_id) {
                     for (child_id, child_data) in update_data {
