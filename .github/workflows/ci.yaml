@@ -44,6 +44,24 @@ jobs:
         run: cargo test --workspace --lib && cargo test --workspace --doc
       - name: Integration tests
         run: cargo test --workspace --test '*' -- --test-threads=1
+      # The steps above run with DEFAULT features only, so every test gated
+      # behind `persy` or `fjall` is never COMPILED, let alone run. A persy
+      # tie-break defect fixed in 56b603a was CI-invisible for exactly this
+      # reason. Keep these commands pinned to `persy,fjall` and NOT to
+      # `--all-features`: `--all-features` also turns on `strict-msg-id`,
+      # which rejects the >32-char and non-alphanumeric message ids that
+      # tests/wire/fixtures/05_edge/03 and /04 assert must PARSE. Those
+      # fixtures encode Gun.js wire behaviour, so the feature must stay off
+      # in the test job. (`cargo clippy --all-targets --all-features` in the
+      # `check` job still proves the full feature set compiles.)
+      - name: Backend unit tests (persy + fjall features)
+        run: cargo test --workspace --lib --features persy,fjall
+      - name: Backend integration tests (persy + fjall features)
+        run: >
+          cargo test --workspace
+          --test persy_e2e --test fjall_e2e
+          --test migration_e2e --test cross_backend_mesh_e2e
+          --features persy,fjall -- --test-threads=1
 
   security:
     name: Security Audit
