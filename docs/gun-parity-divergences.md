@@ -383,27 +383,36 @@ crate::sea::check_cert(&cert, putter, crate::sea::path_of(node_id), child_key, p
 
 Each of these is a real defect or an unmeasured claim. None is fixed. Each states what breaks.
 
-### §8.1 `encrypt`/`decrypt` use the wrong base64 alphabet — REAL PARITY GAP
+### §8.1 `encrypt`/`decrypt` — CLOSED (2026-11-28). It was five defects, and the alphabet was the smallest
 
-**What Gun does.** `gun-js/sea/encrypt.js:24-26`:
+**Originally recorded as one gap: the wrong base64 alphabet.** Measuring it against a real Gun.js peer found five, and the two that mattered were not alphabet bugs. All are fixed; `tests/sea_cross_impl_parity.rs` now proves both directions against the vendored Gun.
 
-```js
-ct: shim.Buffer.from(ct, 'binary').toString(opt.encode || 'base64'),
-iv: rand.iv.toString(opt.encode || 'base64'),
-s: rand.s.toString(opt.encode || 'base64')
+**§8.1a — the alphabet (fixed).** Gun emits `ct`/`iv`/`s` as STANDARD base64 (`encrypt.js:24-26`); BEAM used `BASE64_URL_SAFE_NO_PAD`. **Measured, and this narrowed the fix:** `SEA.decrypt` accepts standard **padded AND unpadded**, and rejects both url-safe forms. ⇒ **the defect is the alphabet, not the padding.** Had the brief's "standard padded" framing been trusted, padding would have been treated as load-bearing when it is irrelevant to Gun's decoder.
+
+**§8.1b — the KDF salt encoding. This was the real blocker.** Gun does `SeaArray.toString('utf8')`, which for a raw byte array is **Latin-1 per byte**, then SHA-256. BEAM did `String::from_utf8_lossy`. Measured:
+
+```
+salt 007f80ff4142434445
+gun   (latin1): 007f c280 c3bf 4142434445
+BEAM  (lossy) : 007f efbfbd efbfbd 4142434445
+keys: 859412bd…  vs  8a32b171…      ← different AES key
 ```
 
-Standard base64. `decrypt.js` reads it the same way.
+A random 9-byte salt contains a byte ≥ 0x80 with **probability 511/512**. **So essentially no BEAM ciphertext ever opened in Gun, and the alphabet was not the reason.** Fixed. The legacy derivation is retained as a decrypt **fallback** — safe because the AES-GCM tag makes a wrong key a hard failure, never plausible garbage.
 
-**What BEAM does.** `src/sea/encrypt.rs:76-78` and `:145-146`, plus `src/sea/decrypt.rs:41-49` and `:127-131`, all use `BASE64_URL_SAFE_NO_PAD`.
+**§8.1c — a remote panic on peer-supplied input.** `aes-gcm`'s `Nonce::<U12>::from_slice()` **panics** (it is not a `Result`) on any length other than 12, and **Gun sends 15-byte IVs by default** (`encrypt.js:19`, `iv: shim.random(15)`). **Any genuine Gun envelope reaching BEAM's decrypt path crashed the process** — a one-message remote DoS requiring no forgery. Fixed by length dispatch (`AesGcm<Aes256,U15>` / `U12`, typed error otherwise). **BEAM keeps writing 12** (NIST-recommended, measured working with Gun) rather than matching Gun byte-for-byte.
 
-**⇒ BEAM cannot decrypt a Gun-encrypted payload, and Gun cannot decrypt a BEAM-encrypted one.** This is the same defect class as §3.2, on a different field.
+**Why this survived:** every BEAM↔BEAM round-trip used BEAM's own nonce length, so the panic branch was structurally unreachable. **The generalizable rule: for any crypto parameter that is a LENGTH, a COUNT, or an ALPHABET, the only test that means anything is one where the OTHER implementation chooses the value.**
 
-**Why it is NOT fixed now.** Changing it would break **every encrypted grant and every secret already on disk** — `grant()` and `secret()` both route through `encrypt`/`decrypt` (see §8.2). Signature parity was safe to change in one commit because signatures are transient; ciphertext is at rest. **This needs its own migration with a version marker, not a drive-by fix.**
+**§8.1d / §8.1e — `SEA.work`.** Same two families, on different inputs: the passphrase proof was url-safe (now standard padded), and its salt was `TextEncoder`-encoded over a *binary string*, so bytes ≥ 0x80 become **two-byte UTF-8**. **§8.1e was found only after §8.1d was fixed, by a falsifier failing** — the two must be corrected together, which is also why the legacy fallback has to pair them: mixing halves yields a third wrong key.
 
-**Pinned.** *Nothing pins this, because nothing exercises a Gun↔BEAM encryption round-trip.*
+**⚠️ NOT a signature.** `encrypt.js:19` is `s: shim.random(9)` — **a 9-byte salt**, unrelated to the `s` in `SEA.sign`. Gun reuses the name. Applying signature validation here would be wrong.
 
-### §8.2 `grant()` / `accept_grant()` KDF mismatch — the owner cannot decrypt their own backup
+**⚠️ Do not "unify" the alphabets.** `pair.rs`/`secret.rs` using base64url no-pad is **correct** — Gun's `keyToJwk` produces exactly that. A sweep that standardised everything would break key derivation.
+
+**Pinned** (`tests/sea_cross_impl_parity.rs`, all `#[ignore]`d — they need Node and the vendored Gun, so run them with `--ignored`): `direction_f1_beam_encrypts_gun_decrypts` · `direction_f2_gun_encrypts_beam_decrypts` (**the 15-byte nonce that used to panic**) · `direction_f3_shared_secret_interops_both_ways` (**asserts the deterministic alphabet, not just round-trip equality** — the earlier version passed under mutation by luck) · `direction_f4_old_url_safe_envelope_still_decrypts` (regression: no data loss) · `direction_f5_tampered_envelope_rejected_by_both` · `direction_f6_work_kdf_matches_gun`.
+
+### §8.2 `grant()` / `accept_grant()` KDF mismatch — CLOSED (2026-11-28, `171694f`)
 
 **Measured, not inferred.**
 
@@ -411,11 +420,15 @@ Standard base64. `decrypt.js` reads it the same way.
 
 `accept_grant()` opens **every** copy — including the owner's — with the **ECDH** key: `src/sea/user.rs:548` calls `secret(owner_epub, pair)`.
 
-**Two different KDFs ⇒ the owner can never decrypt their own backup through `accept_grant`.** The signature now verifies cleanly first (that was T3.1), so the failure surfaces at decryption, which makes it look like tampering. It is not — it is a key-derivation mismatch.
+**Two different KDFs ⇒ the owner could never decrypt their own backup through `accept_grant`.** The signature now verifies cleanly first (that was T3.1), so the failure surfaces at decryption, which makes it look like tampering. It is not — it is a key-derivation mismatch.
+
+**FIXED `171694f` by correcting the WRITER, not by migrating the data.** `grant()` now seals the owner copy with `decrypt_symmetric(secret(owner_epub, pair))`, the same ECDH key the reader derives and the same one the sibling `secret()` path already used. Two writers and one reader now agree by construction rather than by convention.
+
+**⚠️ Backups written before that commit are permanently unrecoverable**, because no code path derives the key they were sealed under. That is deliberate: the alternative — keeping the old KDF alive as a decrypt fallback — would leave a second key-derivation path in the tree forever, and an ECDH failure and an old-format failure would then be indistinguishable. **Pinned by a test that asserts the refusal**, so the loss is a stated property rather than an accident.
 
 **Scope note from the lap that found it:** asserting this in the T3.1 commit would have made that commit fail for a reason unrelated to the signature gate, and skipping it silently would have hidden it. The test was therefore rewritten to assert only what its own commit owns — that the owner backup's *signature* verifies against the owner's pubkey and not a third party's — with a comment naming this defect in full.
 
-**Pinned.** *Not pinned as a defect* — the gap is documented in a comment, not asserted by a test.
+**Pinned** by `owner_backup_roundtrips_through_accept_grant` and `owner_backup_written_by_old_writer_is_unrecoverable` (`src/sea/user.rs`).
 
 ### §8.3 `verify_trust` calls the LOSSY verifier
 
@@ -526,8 +539,8 @@ Everything below was verified **this session** against the named artifact. Nothi
 - `src/sea/sign.rs:104-105` — pre-hash then sign (double hash). `:121` — `BASE64_STANDARD.encode`.
 - `src/sea/verify.rs:82-95` — `decode_signature`, standard-first with url-safe fallback and a 64-byte assertion. `:117-120` — public key decoded as `BASE64_URL_SAFE_NO_PAD`. `:142-144` — double-hash verify.
 - `src/sea/certify.rs:40-47` — `certify` copies `e`,`r`,`w`,`rb`,`wb` from the policy object. `:57-68` — `check_expiry` uses the **wall clock**. `:92-99` — `verify_certificate` (lossy). `:125-133` — `verify_certificate_raw` (faithful). `:136-142` — `is_certified`, **array-only** via `as_array()`.
-- `src/sea/encrypt.rs:55-61` — self-encryption KDF `SHA256(epriv+salt)`. `:76-78` and `:145-146` — `BASE64_URL_SAFE_NO_PAD` for `ct`/`iv`/`s`.
-- `src/sea/decrypt.rs:41-49` and `:127-131` — `BASE64_URL_SAFE_NO_PAD`.
+- `src/sea/encrypt.rs:142-144` and `:228-229` — `BASE64_STANDARD` for `ct`/`iv`/`s` (was `BASE64_URL_SAFE_NO_PAD` before §8.1). `:54-82` — nonce length dispatch `U12`/`U15`.
+- `src/sea/decrypt.rs:230-232` — the test-side envelope builder, also standard.
 - `src/sea/user.rs:296-298` — `encode_path` = `path.replace('/', "__")`, no inverse. `:408` — owner backup via `encrypt(&json!(sec), pair, None)`. `:486` — `verify_trust` calls the lossy `verify_certificate`. `:548` — `accept_grant` derives the ECDH key. **866 lines, 5 test attributes.**
 - `src/message.rs:681` — `fn verify_sig`. `:723-729` — `first_seg` / `~@` fail-open / `&first_seg[1..]`. `:769-775` — `x.y` split taking the first two segments. `:794` — `BASE64_STANDARD` on the old-format path. `:876-882` — `verify_sig` called only when the first char is `~`, `return Err(e)` on failure.
 - `src/types.rs:242` — `String(s) => Ok(Value::Text(s.clone()))`; `:247-253` — object-without-`#` is the only drop path.
