@@ -802,3 +802,17 @@ if !signature_obj.contains_key(":") && !signature_obj.contains_key("~") {
 **Fix:** the `continue` became a `return Err("signed-space value parsed as an object with no envelope fields (neither {m,s} nor {: ,~})")`.
 
 **Tests:** `string_encoded_object_in_signed_space_is_rejected` (the literal fixture) · `attacker_controlled_string_object_is_rejected` (arbitrary payload — the rejection is on the SHAPE, not the content) · **`genuine_signed_envelope_is_still_accepted` (the positive control — without it a reject-every-string patch would pass both).**
+
+### §8.16 THE CLOSURE AUDIT OF `verify_sig` — every `continue` in the loop, named
+
+**Written because §8.13's lesson was that an enumeration is not a closure.** So the enumeration was extended to the whole loop rather than to one more member. Four `continue`s exist inside `verify_sig`'s per-child loop; each is listed with why it is not a bypass. **If a fifth appears, it needs the same treatment before it merges.**
+
+| # | the `continue` | why it is safe |
+|---|---|---|
+| 1 | `if child_key == "_" { continue }` inside the sibling sweep | `_` is the metadata child itself, not a data child. It has no `>` entry by construction (it *is* `>`'s parent), so the sweep would otherwise reject every frame. |
+| 2 | `None => continue` — child named in `>`, absent from the node | There is nothing to verify **and nothing to insert**. `from_put_obj` iterates `node_data`, so an unstated child never reaches storage. Verified by reading the insertion loop, not assumed. |
+| 3 | `let Some(owner_key) = … else { continue }` — the `~@` / public-key-list family | Deliberate, and pinned: §8.14. There is no graph owner to verify against; the alias VALUE is genuinely unchecked, and `alias_soul_accepts_a_non_self_link_value` pins that as an open permissive divergence rather than an accident. |
+| 4 | `if value.as_str() == Some(owner_key) { continue }` — a bare `pub` child | Gun's one legitimate non-envelope value (`sea/index.js:128-131`), **measured** at v0.2020.1241, and the soul-shape condition is load-bearing: `abc~def.ghi/pub` is rejected by Gun and by BEAM (`bare_pub_child_in_non_owner_signed_soul_is_rejected`). |
+
+**What this audit does NOT establish:** that no OTHER early exit exists in the function. `continue` is the shape that bit, twice; but `?`-propagations and `return`s were not enumerated this pass, and a `return Ok` is the same defect wearing different syntax. **That is the next pass's instrument, and it is named here rather than implied.**
+
