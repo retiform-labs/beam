@@ -6,7 +6,7 @@
 use super::{
     KeyPair, SeaError, SessionState, SessionStorage, User, WorkOptions, certify, decrypt,
     decrypt_symmetric, encrypt, encrypt_symmetric, generate_pair, is_pubkey_certified, secret,
-    sign_value, verify_certificate, work,
+    sign_value, verify_certificate, verify_sync, work,
 };
 use crate::{Node, Value as BeamValue};
 use aes_gcm::{
@@ -514,12 +514,34 @@ pub async fn accept_grant(
 
     let outer: JsonValue = serde_json::from_str(&enc_text)
         .map_err(|e| SeaError::Decryption(format!("bad grant json: {}", e)))?;
+
     let enc_json = if outer.get("m").is_some() && outer.get("s").is_some() {
+        // The grant blob is a SEA envelope and MUST be verified before its
+        // ciphertext is handed to the AEAD.
+        //
+        // Who signed it: `User::grant` signs every copy with the OWNER's pair —
+        // both the recipient copy (`sign_value(&enc_for_recipient, pair)`) and
+        // the owner backup (`sign_value(&enc_for_owner, pair)`), where `pair` is
+        // the granting user's. The blob we are reading lives at
+        // `~{owner_pubkey}/grant/{path}/{recipient_pub}`, so the signer is the
+        // owner, and `owner_pubkey` is the key to verify against.
+        //
+        // `m` is a JSON *string*, so `verify_sync` is byte-exact here: the
+        // signed bytes are the string's content, which a parsed Value still
+        // holds verbatim. No `_raw` variant is needed on this path.
+        verify_sync(&outer, owner_pubkey)
+            .map_err(|_| SeaError::VerificationFailed)?;
+
         let msg = outer["m"]
             .as_str()
             .ok_or_else(|| SeaError::Decryption("m not string".into()))?;
         serde_json::from_str(msg).map_err(|e| SeaError::Decryption(format!("bad m: {}", e)))?
     } else {
+        // Legacy bare payload — written before grant blobs were wrapped in a
+        // SEA envelope. There is no signature to check, so the AES-GCM AEAD tag
+        // is the sole integrity guard; it is still substantive, because the key
+        // is derived by ECDH from the owner's epub and the caller's private key
+        // and an attacker cannot forge a tag without it.
         outer
     };
 
@@ -533,4 +555,312 @@ pub async fn accept_grant(
         .as_str()
         .ok_or_else(|| SeaError::Decryption("secret not string".into()))?;
     Ok(sec.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sea::{generate_pair, sign_value};
+
+    /// Read the raw text stored at `~{owner}/grant/{path_key}/{leaf}`.
+    async fn read_grant(
+        node: &mut Node,
+        owner_pub: &str,
+        path_key: &str,
+        leaf: &str,
+    ) -> Option<String> {
+        let mut n = node
+            .get(&format!("~{}", owner_pub))
+            .get("grant")
+            .get(path_key)
+            .get(leaf);
+        match n.once(None).await {
+            Some(BeamValue::Text(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    async fn write_grant(
+        node: &mut Node,
+        owner_pub: &str,
+        path_key: &str,
+        leaf: &str,
+        text: &str,
+    ) {
+        let mut n = node
+            .get(&format!("~{}", owner_pub))
+            .get("grant")
+            .get(path_key)
+            .get(leaf);
+        let _ = n.put(BeamValue::Text(text.to_string())).await;
+    }
+
+    /// Build the (alice, bob, node) fixture with alice having granted bob
+    /// access to `docs/shared`.
+    async fn granted_fixture() -> (User, User, Node) {
+        let mut node = crate::Node::new();
+        let alice = User::create("alice_g", "passA", &mut node).await.unwrap();
+        let bob = User::create("bob_g", "passB", &mut node).await.unwrap();
+
+        let bob_pair = bob.pair();
+        alice
+            .grant(
+                &bob_pair.pub_key,
+                bob_pair.epub_key.as_ref().unwrap(),
+                "docs/shared",
+                &mut node,
+            )
+            .await
+            .unwrap();
+
+        (alice, bob, node)
+    }
+
+    /// Baseline — a valid grant still round-trips with the new ECDSA gate in
+    /// front of the AEAD. Without this there is no evidence the guard is a
+    /// second gate rather than a replacement for the first.
+    #[tokio::test]
+    async fn accept_grant_valid_roundtrip() {
+        let (alice, bob, mut node) = granted_fixture().await;
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+
+        let sec = accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_pair.epub_key.as_ref().unwrap(),
+            &bob_pair,
+            &mut node,
+        )
+        .await
+        .expect("a well-formed grant must still be accepted");
+
+        assert!(!sec.is_empty(), "the recovered secret must not be empty");
+    }
+
+    /// The owner's backup copy at `~{owner}/grant/{path}/{owner_pub}` carries a
+    /// signature by the owner, and that signature must verify against the
+    /// owner's pubkey -- the same key the recipient copy verifies against.
+    ///
+    /// SCOPE NOTE (deliberate, and the reason this test does NOT call
+    /// `accept_grant`): the owner copy is encrypted by `grant()` with
+    /// `encrypt(&json!(sec), pair, None)` -- SELF-encryption, whose AES key is
+    /// `SHA256(epriv + salt)`. `accept_grant` opens every copy with
+    /// `decrypt_symmetric(secret(owner_epub, pair))` -- an ECDH key. Those are
+    /// two different KDFs, so the owner can never decrypt their own backup
+    /// through `accept_grant`. That is a REAL pre-existing defect, found while
+    /// writing this test and reported rather than fixed here (it is a `grant()`/
+    /// `accept_grant` key-derivation question, not the signature gate this
+    /// commit adds). Asserting it here would fail for a reason unrelated to this
+    /// change, and silently skipping it would hide it.
+    #[tokio::test]
+    async fn accept_grant_owner_backup_signature_verifies() {
+        let (alice, bob, mut node) = granted_fixture().await;
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+
+        let owner_text = read_grant(
+            &mut node,
+            &alice_pair.pub_key,
+            "docs__shared",
+            &alice_pair.pub_key,
+        )
+        .await
+        .expect("owner backup copy must exist");
+
+        let owner_json: JsonValue = serde_json::from_str(&owner_text).unwrap();
+        assert!(
+            owner_json.get("m").is_some() && owner_json.get("s").is_some(),
+            "owner backup must be a SEA envelope"
+        );
+
+        // The owner signed it, so it verifies against the owner's pubkey.
+        verify_sync(&owner_json, &alice_pair.pub_key)
+            .expect("the owner backup must verify against the owner's pubkey");
+
+        // And NOT against a third party's key -- proof the check is a real
+        // key-identity check and not an unconditional pass.
+        assert!(
+            verify_sync(&owner_json, &bob_pair.pub_key).is_err(),
+            "the owner backup must not verify against a different key"
+        );
+
+        // The recipient copy is signed by the same key (see `grant`).
+        let recipient_text = read_grant(
+            &mut node,
+            &alice_pair.pub_key,
+            "docs__shared",
+            &bob_pair.pub_key,
+        )
+        .await
+        .expect("recipient copy must exist");
+        let recipient_json: JsonValue = serde_json::from_str(&recipient_text).unwrap();
+        verify_sync(&recipient_json, &alice_pair.pub_key)
+            .expect("the recipient copy is signed by the owner too");
+    }
+
+    /// Adversarial — a tampered `s` is rejected. This is the defect named: the
+    /// old code read `{m,s}`, KEPT `m` and DISCARDED `s` without verifying it,
+    /// so a flipped signature byte was indistinguishable from a good one.
+    #[tokio::test]
+    async fn accept_grant_rejects_tampered_signature() {
+        let (alice, bob, mut node) = granted_fixture().await;
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+
+        // Sanity: the untouched grant is accepted.
+        accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_pair.epub_key.as_ref().unwrap(),
+            &bob_pair,
+            &mut node,
+        )
+        .await
+        .expect("control: the pristine grant must be accepted");
+
+        let text = read_grant(&mut node, &alice_pair.pub_key, "docs__shared", &bob_pair.pub_key)
+            .await
+            .expect("recipient copy must exist");
+        let mut outer: JsonValue = serde_json::from_str(&text).unwrap();
+
+        // Flip the first character of `s` to a different base64 character.
+        let s = outer["s"].as_str().unwrap().to_string();
+        let mut chars: Vec<char> = s.chars().collect();
+        chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
+        outer["s"] = json!(chars.into_iter().collect::<String>());
+        write_grant(
+            &mut node,
+            &alice_pair.pub_key,
+            "docs__shared",
+            &bob_pair.pub_key,
+            &outer.to_string(),
+        )
+        .await;
+
+        let res = accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_pair.epub_key.as_ref().unwrap(),
+            &bob_pair,
+            &mut node,
+        )
+        .await;
+
+        assert!(
+            res.is_err(),
+            "a grant carrying a tampered signature must be rejected"
+        );
+    }
+
+    /// Adversarial — a grant whose `m` is tampered is rejected.
+    ///
+    /// The tampered body is re-signed with the owner's real key, so the ECDSA
+    /// gate passes and the AES-GCM AEAD tag is what fails. That is the point:
+    /// the two guards are independent, and the AEAD still catches body
+    /// corruption that a valid signature would otherwise bless.
+    #[tokio::test]
+    async fn accept_grant_rejects_tampered_ciphertext() {
+        let (alice, bob, mut node) = granted_fixture().await;
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+
+        let text = read_grant(&mut node, &alice_pair.pub_key, "docs__shared", &bob_pair.pub_key)
+            .await
+            .expect("recipient copy must exist");
+        let outer: JsonValue = serde_json::from_str(&text).unwrap();
+        let mut enc: JsonValue = serde_json::from_str(outer["m"].as_str().unwrap()).unwrap();
+
+        // Corrupt the ciphertext, leave iv/s alone.
+        let ct = enc["ct"].as_str().unwrap().to_string();
+        let mut chars: Vec<char> = ct.chars().collect();
+        chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
+        enc["ct"] = json!(chars.into_iter().collect::<String>());
+
+        // Re-sign with the OWNER's real key, so the signature is genuinely
+        // valid over these bytes.
+        let resigned = sign_value(&enc, &alice_pair).await.unwrap();
+        let resigned_text = match resigned {
+            BeamValue::Text(t) => t,
+            other => panic!("sign_value returned {other:?}"),
+        };
+
+        // Prove the ECDSA gate passes on the tampered body, otherwise this test
+        // would be measuring the signature check rather than the AEAD.
+        let resigned_json: JsonValue = serde_json::from_str(&resigned_text).unwrap();
+        verify_sync(&resigned_json, &alice_pair.pub_key)
+            .expect("control: the re-signed tampered body must pass ECDSA");
+
+        write_grant(
+            &mut node,
+            &alice_pair.pub_key,
+            "docs__shared",
+            &bob_pair.pub_key,
+            &resigned_text,
+        )
+        .await;
+
+        let res = accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_pair.epub_key.as_ref().unwrap(),
+            &bob_pair,
+            &mut node,
+        )
+        .await;
+
+        assert!(
+            res.is_err(),
+            "a correctly-signed grant with corrupted ciphertext must fail the AEAD"
+        );
+    }
+
+    /// Adversarial — a grant signed by the WRONG key is rejected.
+    ///
+    /// The blob sits under alice's grant path, so it is expected to be signed by
+    /// alice. Here an impostor signs an otherwise well-formed grant with its own
+    /// key: the AEAD would still open (the ECDH key is alice/bob), so only the
+    /// ECDSA gate can reject it. That is what makes this test worth having.
+    #[tokio::test]
+    async fn accept_grant_rejects_wrong_signer() {
+        let (alice, bob, mut node) = granted_fixture().await;
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+        let mallory = generate_pair().await.unwrap();
+
+        let text = read_grant(&mut node, &alice_pair.pub_key, "docs__shared", &bob_pair.pub_key)
+            .await
+            .expect("recipient copy must exist");
+        let outer: JsonValue = serde_json::from_str(&text).unwrap();
+        let enc: JsonValue = serde_json::from_str(outer["m"].as_str().unwrap()).unwrap();
+
+        // Same body, wrong signer.
+        let forged = sign_value(&enc, &mallory).await.unwrap();
+        let forged_text = match forged {
+            BeamValue::Text(t) => t,
+            other => panic!("sign_value returned {other:?}"),
+        };
+        write_grant(
+            &mut node,
+            &alice_pair.pub_key,
+            "docs__shared",
+            &bob_pair.pub_key,
+            &forged_text,
+        )
+        .await;
+
+        let res = accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_pair.epub_key.as_ref().unwrap(),
+            &bob_pair,
+            &mut node,
+        )
+        .await;
+
+        assert!(
+            res.is_err(),
+            "a grant signed by anyone other than the owner must be rejected"
+        );
+    }
 }
