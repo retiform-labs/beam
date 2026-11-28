@@ -1,10 +1,26 @@
 //! Digital signatures — Gun.js `sea/sign.js` equivalent.
 //!
-//! Signs JSON data using ECDSA P-256 with SHA-256, returning the Gun.js
-//! wire format: `{"m": message, "s": signature}` where:
+//! Signs JSON data using ECDSA P-256, returning the Gun.js wire format
+//! `{"m": message, "s": signature}` where:
 //!
 //! - `m` is the JSON-serialized message
-//! - `s` is the base64-encoded 64-byte signature (r || s)
+//! - `s` is the base64url-no-pad encoded 64-byte signature (r || s)
+//!
+//! # Double hashing — load-bearing for wire compatibility
+//!
+//! Gun.js signs `SHA256(SHA256(json))`, **not** `SHA256(json)`. In
+//! `gun/sea/sign.js` the message is hashed once (`sha(json)`) and that digest
+//! is then handed to WebCrypto's
+//! `sign({name:'ECDSA', hash:{name:'SHA-256'}}, key, digest)`, which hashes it
+//! a second time before signing. `gun/sea/verify.js` mirrors it exactly
+//! (`sha(json.m)`, then the same WebCrypto call).
+//!
+//! `p256`'s `Signer`/`Verifier` implement ES256 and hash internally, so passing
+//! raw message bytes here yields a *single* hash: no Gun.js peer can verify our
+//! output, and we cannot verify theirs. We therefore pre-hash and hand the
+//! digest to `sign()`, producing `SHA256(SHA256(message))` — exactly the shape
+//! [`crate::message`]'s `verify_sig` already uses for the legacy `{":","~"}`
+//! wire format.
 //!
 //! # Blocking
 //!
@@ -30,6 +46,7 @@ use super::{KeyPair, SeaError};
 use base64::prelude::*;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::convert::TryInto;
 
 /// Sign JSON data with a key pair's private key.
@@ -71,8 +88,12 @@ pub async fn sign(data: &Value, pair: &KeyPair) -> Result<Value, SeaError> {
         let signing_key = SigningKey::from_bytes(&priv_array.into())
             .map_err(|e| SeaError::Crypto(format!("invalid private key: {}", e)))?;
 
-        // Sign the message (ECDSA P-256 with internal SHA-256 hashing)
-        let signature: Signature = signing_key.sign(message.as_bytes());
+        // Gun.js double-hashes: SHA256(SHA256(message)). `p256`'s Signer is
+        // ES256 and hashes internally, so we pre-hash and sign the digest —
+        // a single `sign(message.as_bytes())` would only hash once and no
+        // Gun.js peer could verify it.
+        let digest = Sha256::digest(message.as_bytes());
+        let signature: Signature = signing_key.sign(&digest);
         let sig_bytes = signature.to_bytes();
 
         // Encode signature as base64 (r||s, 64 bytes)
