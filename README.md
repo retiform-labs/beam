@@ -556,7 +556,17 @@ BEAM supports five wire-compatible leaf types, matching Gun.js:
 
 ## Cryptography (SEA Layer)
 
-The SEA (Security, Encryption, Authorization) module implements Gun.js-compatible cryptography. All operations use `ring` for primitives and `pbkdf2` for key derivation.
+The SEA (Security, Encryption, Authorization) module implements Gun.js-compatible
+cryptography: ECDSA P-256 signatures, ECDH key exchange, AES-256-GCM encryption and
+PBKDF2 derivation over `p256`, `aes-gcm`, `sha2` and `pbkdf2`. (`ring` appears in the
+dependency graph only transitively, via `stun`; no SEA operation uses it.)
+
+**Wire compatibility is verified by execution, not by reading Gun.js.**
+`tests/sea_cross_impl_parity.rs` signs, verifies, encrypts, decrypts and derives
+secrets in *both* directions against a vendored Gun.js
+(`tests/wire-live/node_modules/gun`) and fails if the two implementations ever
+disagree. That harness is the acceptance criterion for any change here — an
+internal round-trip proves only that both halves share the same assumption.
 
 ### Key Pair Generation
 
@@ -645,6 +655,49 @@ node.stop();
 | **Frozen** | Nobody (append-only, content-addressed) | Anyone | `#` (content hash = key) |
 
 When `allow_public_space=false`, the node rejects unsigned puts to public space — only user-signed data (`~{pub}`) and content-addressed data (`#` namespace) are accepted. This matches Gun.js `opt.enforce` semantics.
+
+### Write-Certificate ACL
+
+Gun's `SEA.certify` issues a capability certificate and a peer enforces it through
+`check.pub`. BEAM implements the same shape in `sea::certify`, `sea::lex` and
+`sea::policy`, evaluated inside `verify_sig` — the one point where the soul, the raw
+value, the envelope and the certificate are simultaneously present.
+
+- **`sea::lex`** is a faithful port of the `String.match` that actually runs in Node
+  (installed by `src/shim.js`; `Gun.text` does not exist there). A bare-string policy
+  is **exact-only**; `*` is a **prefix** operator, valid only as an object key, and
+  crosses `/`; a lone `<` is an **inclusive** upper bound. It is not a glob engine and
+  should not become one.
+- **`sea::policy`** applies Gun's four-disjunct path/key evaluation plus the `+`
+  routing rule.
+- **Expiry is evaluated against the put's own write state, never the wall clock** —
+  otherwise two peers with skewed clocks disagree about the same replicated put.
+
+**The ceiling, stated plainly:** there is no *global* write rejection. A certificate is
+enforced by each peer that receives it, so a writer that ignores it can still store
+locally; the guarantee is per-peer. That is inherent to the data type rather than a
+BEAM limitation — closing it would require an ordering authority Gun does not have.
+
+**Not implemented, deliberately:** `wb` write-block maps (Gun marks them
+intent-to-deprecate, and they are the only I/O in the check), read policies (`r` is
+parsed and ignored), revocation, and key rotation. Every deliberate divergence from
+Gun.js, with the upstream line and whether a test pins it, is recorded in
+[`docs/gun-parity-divergences.md`](docs/gun-parity-divergences.md).
+
+### Base64 alphabets are not uniform, on purpose
+
+| field | alphabet | why |
+|---|---|---|
+| signatures | standard padded | Gun emits standard; a url-safe signature cannot be decoded by a Gun peer |
+| public keys | base64url no-pad | Gun's `keyToJwk` produces exactly this |
+| encrypted `ct`/`iv`/`s`/`ek` | standard padded | as Gun's `SEA.encrypt` |
+| passphrase proof (`SEA.work`) | standard padded | as Gun's `SEA.work` |
+
+Decoding is lenient everywhere — standard first, url-safe fallback — so ciphertext and
+signatures written by earlier BEAM versions still read. **Do not "unify" these
+alphabets.** Each is keyed to what a Gun peer actually parses, and a well-meaning
+sweep would break key derivation.
+
 
 ---
 
