@@ -1695,6 +1695,25 @@ mod tests {
     /// makes `cargo clippy -p beamdb --lib -- -D warnings` report
     /// `clippy::await_holding_lock` naming every await point inside that
     /// function (`user.rs:561/567/568/571` when the reverted site was `secret`).
+    ///
+    /// # ⚠️ NATIVE ONLY — and that gate is load-bearing
+    ///
+    /// `Send` matters because spawning onto tokio's multi-threaded runtime
+    /// requires it. On `wasm32` the runtime is single-threaded and the
+    /// convention is inverted: `spawn_local` requires `!Send`, and
+    /// `tokio_with_wasm::time::Timeout` is deliberately not `Send`.
+    ///
+    /// Without this gate the assertion breaks the wasm build —
+    /// `cargo build --target wasm32-unknown-unknown --tests` fails with
+    /// "future cannot be sent between threads safely" on `node.rs`'s timeout
+    /// and on each of the three futures. That is not a regression in the
+    /// futures; it is the property being asserted where it does not apply.
+    ///
+    /// MEASURED 2026-11-28: this test shipped ungated, the native suite stayed
+    /// green, and `just test-wasm` failed for a day. Cause of the invisibility:
+    /// no wasm job exists in `ci.yaml`, so the only job that could have caught
+    /// it never ran.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn public_user_futures_are_send() {
         fn _trust_fut<'a>(
