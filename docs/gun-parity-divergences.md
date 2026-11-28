@@ -814,5 +814,15 @@ if !signature_obj.contains_key(":") && !signature_obj.contains_key("~") {
 | 3 | `let Some(owner_key) = … else { continue }` — the `~@` / public-key-list family | Deliberate, and pinned: §8.14. There is no graph owner to verify against; the alias VALUE is genuinely unchecked, and `alias_soul_accepts_a_non_self_link_value` pins that as an open permissive divergence rather than an accident. |
 | 4 | `if value.as_str() == Some(owner_key) { continue }` — a bare `pub` child | Gun's one legitimate non-envelope value (`sea/index.js:128-131`), **measured** at v0.2020.1241, and the soul-shape condition is load-bearing: `abc~def.ghi/pub` is rejected by Gun and by BEAM (`bare_pub_child_in_non_owner_signed_soul_is_rejected`). |
 
-**What this audit does NOT establish:** that no OTHER early exit exists in the function. `continue` is the shape that bit, twice; but `?`-propagations and `return`s were not enumerated this pass, and a `return Ok` is the same defect wearing different syntax. **That is the next pass's instrument, and it is named here rather than implied.**
+**The `return` audit, run immediately rather than deferred.** `continue` was the shape that bit, so the sibling shape was measured in the same pass instead of being named as future work:
+
+```
+grep -n 'return Ok' src/message.rs   ->  4 hits, ALL inside `//` comments
+```
+
+**`verify_sig` contains ZERO `return Ok`.** All eight `return`s in the function body are `return Err`, each rejecting a specific shape (`:901`, `:1020`, `:1095`, `:1146`, `:1181`, `:1236`, `:1252`, `:1275`). The function has exactly one success path — reaching the end of the loop — and no early acceptance. **That is the property the two bypasses violated, and it now holds by measurement rather than by reading.**
+
+**What remains unestablished, stated precisely:** `?`-propagations inside the loop were not enumerated. They are structurally safer than `return Ok` — a `?` on a `Result<T, E>` propagates a rejection, not an acceptance — but `?` on a `Result<_, E>` whose `Ok` is then DISCARDED is an acceptance, and that shape was not swept. Named, not implied, and narrow.
+
+⚠️ **A doc comment at `:2686` predicts this exact future defect** — *"It would fail if the skip ever became conditional on the current child while still `return`ing — e.g. someone adding `if child_key == "pub" { return Ok(()) }` in this loop."* **The prediction is now backed by a measurement that zero such returns exist**, rather than by a comment asserting it.
 
