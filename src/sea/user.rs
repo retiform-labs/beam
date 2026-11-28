@@ -1,4 +1,3 @@
-#![allow(clippy::await_holding_lock)] // TODO: Refactor in SEA review pass — extract data from MutexGuard before await
 #![allow(deprecated)]
 //! User authentication and session management
 //! Provides create/auth/leave/recall using BEAM's graph persistence
@@ -367,24 +366,33 @@ impl User {
         path: Option<&str>,
         db: &mut Node,
     ) -> Result<(), SeaError> {
-        let inner = self
-            .inner
-            .read()
-            .map_err(|_| SeaError::SessionStorage("lock poisoned".to_string()))?;
-        if !inner.is_authenticated {
-            return Err(SeaError::NotAuthenticated);
-        }
+        // Clone out of the guard, then DROP it before the first `.await`.
+        // A `std::sync::RwLock` read guard held across an await point makes the
+        // future non-`Send`; that is exactly what the file-level
+        // `#![allow(clippy::await_holding_lock)]` was hiding. The guard is not
+        // needed past this clone, so holding it bought nothing and cost `Send`.
+        let pair_owned = {
+            let inner = self
+                .inner
+                .read()
+                .map_err(|_| SeaError::SessionStorage("lock poisoned".to_string()))?;
+            if !inner.is_authenticated {
+                return Err(SeaError::NotAuthenticated);
+            }
+            inner.pair.clone()
+        };
+        let pair = &pair_owned;
 
         let certificants = vec![recipient_pubkey.to_string()];
         let policies = path.map(|p| json!({"w": p}));
-        let signed = certify(&certificants, policies.as_ref(), &inner.pair).await?;
+        let signed = certify(&certificants, policies.as_ref(), pair).await?;
 
         let path_key = match path {
             Some(p) => encode_path(p)?,
             None => "global".to_string(),
         };
         let mut trust_node = db
-            .get(&format!("~{}", inner.pair.pub_key))
+            .get(&format!("~{}", pair.pub_key))
             .get("trust")
             .get(&path_key);
         let _ = trust_node.put(BeamValue::Text(signed.to_string())).await;
@@ -401,14 +409,22 @@ impl User {
         data_path: &str,
         db: &mut Node,
     ) -> Result<(), SeaError> {
-        let inner = self
-            .inner
-            .read()
-            .map_err(|_| SeaError::SessionStorage("lock poisoned".to_string()))?;
-        if !inner.is_authenticated {
-            return Err(SeaError::NotAuthenticated);
-        }
-        let pair = &inner.pair;
+        // Clone out of the guard, then DROP it before the first `.await`.
+        // A `std::sync::RwLock` read guard held across an await point makes the
+        // future non-`Send`; that is exactly what the file-level
+        // `#![allow(clippy::await_holding_lock)]` was hiding. The guard is not
+        // needed past this clone, so holding it bought nothing and cost `Send`.
+        let pair_owned = {
+            let inner = self
+                .inner
+                .read()
+                .map_err(|_| SeaError::SessionStorage("lock poisoned".to_string()))?;
+            if !inner.is_authenticated {
+                return Err(SeaError::NotAuthenticated);
+            }
+            inner.pair.clone()
+        };
+        let pair = &pair_owned;
         let path_key = encode_path(data_path)?;
 
         // 1. Retrieve or create a 16-byte random secret for this data path
@@ -521,14 +537,22 @@ impl User {
         path: &str,
         db: &mut Node,
     ) -> Result<(), SeaError> {
-        let inner = self
-            .inner
-            .read()
-            .map_err(|_| SeaError::SessionStorage("lock poisoned".to_string()))?;
-        if !inner.is_authenticated {
-            return Err(SeaError::NotAuthenticated);
-        }
-        let pair = &inner.pair;
+        // Clone out of the guard, then DROP it before the first `.await`.
+        // A `std::sync::RwLock` read guard held across an await point makes the
+        // future non-`Send`; that is exactly what the file-level
+        // `#![allow(clippy::await_holding_lock)]` was hiding. The guard is not
+        // needed past this clone, so holding it bought nothing and cost `Send`.
+        let pair_owned = {
+            let inner = self
+                .inner
+                .read()
+                .map_err(|_| SeaError::SessionStorage("lock poisoned".to_string()))?;
+            if !inner.is_authenticated {
+                return Err(SeaError::NotAuthenticated);
+            }
+            inner.pair.clone()
+        };
+        let pair = &pair_owned;
         let path_key = encode_path(path)?;
         let user_root = format!("~{}", pair.pub_key);
 
