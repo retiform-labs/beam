@@ -409,7 +409,7 @@ async fn direction_e1_beam_single_cert_certifies_under_gun_predicate() {
     let delegate = generate_pair().await.expect("BEAM pair");
 
     let cert = certify(
-        &[delegate.pub_key.clone()],
+        std::slice::from_ref(&delegate.pub_key),
         Some(&json!({"w": "shared/"})),
         &authority,
     )
