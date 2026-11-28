@@ -562,3 +562,146 @@ impl WasmOpfsStorage {
         self.db_ready.load(Ordering::SeqCst)
     }
 }
+
+// Per-adapter LWW + control-node tests.
+//
+// `WasmOpfsStorage::new()` leaves `db_ready = false` and `root_dir = None`, so
+// `handle_put`'s OPFS write-through branch is skipped entirely and the
+// assertions observe the in-memory merge only -- no browser OPFS required,
+// even though the adapter itself needs a browser to do real I/O. That is
+// exactly the code path under test.
+//
+// `#[wasm_bindgen_test]`, not `#[test]`: a plain `#[test]` COMPILES for
+// wasm32 but never EXECUTES (rarely run by cargo's harness, which reports
+// "no tests to run" for them). Run with:
+//   CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \\
+//     cargo test --target wasm32-unknown-unknown --no-default-features --lib
+#[cfg(all(test, target_arch = "wasm32"))]
+mod lww_tests {
+    use super::*;
+    use crate::actor::{ActorContext, Addr};
+    use wasm_bindgen_test::*;
+
+    fn data(v: &str, ts: f64) -> NodeData {
+        NodeData {
+            value: Value::Text(v.to_string()),
+            updated_at: ts,
+        }
+    }
+
+    fn tomb(ts: f64) -> NodeData {
+        NodeData {
+            value: Value::Null,
+            updated_at: ts,
+        }
+    }
+
+    fn put_of(node: &str, key: &str, child: NodeData) -> Put {
+        let mut children = BTreeMap::default();
+        children.insert(key.to_string(), child);
+        let mut nodes = BTreeMap::default();
+        nodes.insert(node.to_string(), children);
+        Put::new(nodes, Some("t".to_string()), Addr::noop())
+    }
+
+    fn ctx() -> ActorContext {
+        ActorContext::new("wasm-opfs-test".to_string())
+    }
+
+    fn read(storage: &WasmOpfsStorage, node: &str, key: &str) -> Option<NodeData> {
+        storage.cache.read().get(node).and_then(|c| c.get(key).cloned())
+    }
+
+    /// * The convergence falsifier: same two equal-timestamp puts in both
+    /// arrival orders must leave identical state.
+    #[wasm_bindgen_test]
+    fn equal_timestamp_ties_converge_across_arrival_orders() {
+        let c = ctx();
+
+        let mut fwd = WasmOpfsStorage::new();
+        fwd.handle_put(put_of("n", "k", data("a", 42.0)), &c);
+        fwd.handle_put(put_of("n", "k", data("b", 42.0)), &c);
+        let f = read(&fwd, "n", "k").map(|n| n.value);
+
+        let mut rev = WasmOpfsStorage::new();
+        rev.handle_put(put_of("n", "k", data("b", 42.0)), &c);
+        rev.handle_put(put_of("n", "k", data("a", 42.0)), &c);
+        let r = read(&rev, "n", "k").map(|n| n.value);
+
+        assert_eq!(f, r, "wasm_opfs must converge regardless of arrival order");
+        assert_eq!(f, Some(Value::Text("b".to_string())));
+    }
+
+    /// Equal timestamps, incoming SMALLER keeps the incumbent.
+    #[wasm_bindgen_test]
+    fn equal_timestamp_incoming_smaller_keeps() {
+        let c = ctx();
+        let mut s = WasmOpfsStorage::new();
+        s.handle_put(put_of("n", "k", data("b", 5.0)), &c);
+        s.handle_put(put_of("n", "k", data("a", 5.0)), &c);
+        assert_eq!(
+            read(&s, "n", "k").map(|n| n.value),
+            Some(Value::Text("b".to_string()))
+        );
+    }
+
+    /// ADVERSARIAL: a tombstone at an equal timestamp sorts above a quoted
+    /// string and must overwrite it; the reverse order must not resurrect.
+    #[wasm_bindgen_test]
+    fn equal_timestamp_tombstone_overwrites_live_string() {
+        let c = ctx();
+
+        let mut live_then_tomb = WasmOpfsStorage::new();
+        live_then_tomb.handle_put(put_of("n", "k", data("live", 7.0)), &c);
+        live_then_tomb.handle_put(put_of("n", "k", tomb(7.0)), &c);
+        assert_eq!(
+            read(&live_then_tomb, "n", "k").map(|n| n.value),
+            Some(Value::Null),
+            "a tombstone at equal state must overwrite a live string"
+        );
+
+        let mut tomb_then_live = WasmOpfsStorage::new();
+        tomb_then_live.handle_put(put_of("n", "k", tomb(7.0)), &c);
+        tomb_then_live.handle_put(put_of("n", "k", data("live", 7.0)), &c);
+        assert_eq!(
+            read(&tomb_then_live, "n", "k").map(|n| n.value),
+            Some(Value::Null),
+            "a string sorts below null, so it cannot dislodge a tombstone"
+        );
+    }
+
+    /// `_`-prefixed control souls must never enter the cache -- the read path
+    /// for this adapter -- covering BOTH the single-put and batch-put handlers,
+    /// each of which carries its own copy of the guard.
+    ///
+    /// SCOPE, STATED PRECISELY: with `new()` the backing store is not open
+    /// (`db: None` / `db_ready: false`), so this asserts the MERGE and the
+    /// READ PATH, not the persistence layer. It is not a vacuous test -- the
+    /// cache genuinely holds the guard's decision and a regression that
+    /// dropped it would put `_ack` in the cache -- but it says nothing about
+    /// whether a sentinel could reach the store. That question is separate and
+    /// reported separately as an untested surface.
+    #[wasm_bindgen_test]
+    fn underscore_control_nodes_are_not_persisted() {
+        let c = ctx();
+        let mut s = WasmOpfsStorage::new();
+
+        s.handle_put(put_of("_ack", "x", data("v", 1.0)), &c);
+        s.handle_put(put_of("real", "x", data("v", 1.0)), &c);
+
+        assert!(!s.cache.read().contains_key("_ack"));
+        assert!(s.cache.read().contains_key("real"));
+
+        let batch = BatchPut::new(
+            vec![
+                put_of("_flushed", "x", data("v", 1.0)),
+                put_of("real_batch", "x", data("v", 1.0)),
+            ],
+            Addr::noop(),
+        );
+        s.handle_batch_put(batch, &c);
+
+        assert!(!s.cache.read().contains_key("_flushed"));
+        assert!(s.cache.read().contains_key("real_batch"));
+    }
+}
