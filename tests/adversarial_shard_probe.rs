@@ -5,7 +5,7 @@
 //! - `c1b`, `c10`, `c13` and `c6` FAIL — they assert the SECURE expectation, and
 //!   that failure is the evidence for `docs/gun-parity-divergences.md` §8.17.
 //! - 12 pass — the four previously-fixed classes still hold, plus controls.
-//! **Do not "fix" these tests to green.** They are the register.
+//!   **Do not "fix" these tests to green.** They are the register.
 //!
 //! ⚠️ `c13` carried NO ASSERTION when it was first written — it printed and
 //! passed. A probe that only prints cannot fail, and would have been read as
@@ -98,7 +98,12 @@ fn verdict(raw: &str, allow: bool) -> String {
                         if ch.is_empty() {
                             return format!("ACCEPTED soul={} <no children inserted>", soul);
                         }
-                        for (k, nd) in ch.iter() {
+                        // ⚠️ This was a `for` with a `return` as its only body —
+                        // clippy is right that it never loops. `.first()` says the
+                        // same thing without pretending to iterate, and it makes the
+                        // limitation explicit: this reports the FIRST child only, so
+                        // a frame accepted with several children shows one of them.
+                        if let Some((k, nd)) = ch.iter().next() {
                             return format!(
                                 "ACCEPTED soul={} key={} state={} value={:?}",
                                 soul, k, nd.updated_at, nd.value
