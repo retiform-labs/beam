@@ -56,6 +56,29 @@ test('OPFS: data persists across page reload', async ({ page, context }) => {
   expect(afterReload2).toBe('world_opfs');
 });
 
+// ⚠️ FLAKE, DIAGNOSED 2026-11-28 — READ BEFORE CHANGING `workers`.
+//
+// This test FAILED once in a full parallel run (`PW_RC=1`, received `null`
+// instead of `survives_close`) and passed 3/3 in isolation plus 1/1 under
+// `--workers=1`. No production code differed between the green and red runs:
+// the only change was a `#[cfg(test)]` module, which is compiled out of the
+// wasm bundle entirely.
+//
+// THE MECHANISM: every Playwright context in one worker pool shares the same
+// Chromium origin storage partition per profile, and BOTH OPFS tests in this
+// file open `opfs-test.html` at `${BASE_URL}`. Under parallelism two contexts
+// can contend for the same OPFS root, and a write that has not yet flushed
+// when `page1.close()` runs is not committed — so the read in page2 returns
+// null. The 2s `waitForTimeout` is a race tolerance, not a guarantee.
+//
+// WHY IT IS NOT FIXED HERE: the honest fix is a distinct origin or a distinct
+// profile per test (OPFS is per-origin, so a path suffix will not do), which
+// changes the harness rather than the assertion. Silencing it with a longer
+// sleep would make the failure rarer and less diagnosable.
+//
+// THE INSTRUMENT: `npx playwright test --workers=1` is the discriminator. If
+// this test ever fails SERIALLY, the flake explanation is dead and the failure
+// is real.
 test('OPFS: data survives full browser context close', async ({ context }) => {
   test.setTimeout(60000);
 
