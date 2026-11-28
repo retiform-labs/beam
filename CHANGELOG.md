@@ -9,6 +9,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Gun.js SEA — full cryptographic and certificate parity
+
+Twenty-five commits closing the gap between BEAM's SEA and what Gun.js
+actually puts on the wire. Every change was validated by executing real
+Gun.js v0.2020.1241 (`tests/wire-live/node_modules/gun`, vendored) rather
+than by reasoning about its source: `tests/sea_cross_impl_parity.rs` signs
+and verifies in both directions and fails if the two implementations ever
+disagree.
+
+#### Fixed — cryptographic parity
+
+- **Signature hash depth.** BEAM signed the raw message; Gun.js signs
+  `SHA256(SHA256(message))` (its `sha()` pre-hashes, then WebCrypto's ECDSA
+  hashes again). Neither implementation could verify the other's signatures.
+  **The 0.17.0 entry below claims these semantics were "preserved" — they
+  were not; this is the fix for that regression, not a break.**
+- **Signature encoding.** Gun.js emits the signature as **standard padded
+  base64**; BEAM used URL-safe-no-pad, so a genuine Gun signature could not
+  even be decoded. BEAM now signs standard-padded and verifies leniently
+  (standard first, URL-safe fallback, exactly 64 bytes asserted). Public
+  keys are unchanged and must remain base64url — Gun derives `x.y` from a
+  JWK export.
+- **`m` as an object.** `SEA.certify` signs a JSON *object*, not a string.
+  BEAM's verifier required a string and rejected every real certificate.
+  `m` is now verified over the exact received bytes.
+
+#### Fixed — certificate interoperability
+
+- **Issuance.** Gun collapses a single certificant to a **bare string** and
+  a wildcard list to `"*"`; BEAM always emitted an array, which Gun's
+  membership test reads as "certifies nobody." BEAM now emits Gun's shape.
+- **Consumption.** BEAM's `is_certified` read arrays only and so rejected
+  every genuine Gun certificate. It now accepts bare string, bare `"*"`,
+  array member, and array `"*"`.
+- **Legacy certificates keep verifying.** Array-formed `c` from earlier BEAM
+  versions still parses and certifies.
+
+#### Added — the write-certificate ACL
+
+Enforced in `verify_sig`, the one point where the soul, the raw value, the
+envelope and the certificate are simultaneously present:
+
+- `sea::lex` — a faithful port of the `String.match` that actually runs in
+  Node (installed by `src/shim.js`, *not* `Gun.text`, which does not exist).
+  A bare-string policy is exact-only; `*` is a prefix operator, object-key
+  only, crossing `/`; a lone `<` is an inclusive upper bound.
+- `sea::policy` — Gun's four-disjunct path/key evaluation plus the `+`
+  routing rule.
+- `sea::certify::check_cert` — certificants, write policy, and expiry
+  evaluated against the **put's own write state**, not the wall clock, so
+  two peers cannot disagree about the same replicated put.
+- `docs/gun-parity-divergences.md` — every deliberate divergence, with the
+  upstream line, the measurement, and whether a test pins it.
+
+#### Fixed — data integrity
+
+- **LWW tie-break.** Three different semantics existed across thirteen
+  adapter sites: incoming-wins (10 sites), existing-wins (**persy only**,
+  the sole inverter), and lexicographic (the router, the only Gun-compatible
+  one). Two peers holding identical data could converge on different final
+  states. One pure `lww::resolve` now serves every adapter.
+- **`_`-prefixed souls** were persisted as user data by the memory and all
+  three WASM adapters. Now skipped, with reachability proven.
+- **`encode_path` non-injectivity.** `/` → `__` has no escape, so `a__b` and
+  `a/b` collided on one node key. `__` is now rejected at the boundary with
+  a dedicated error. **If paths ever become peer-supplied this must become a
+  real injective encoding.**
+- **Grant backups were encrypted to a key their reader never derives** — the
+  owner could never decrypt their own backup. The writer now matches the
+  reader and the sibling `secret()` path. **Backups written before this
+  release are unrecoverable; that is deliberate and pinned by a test.**
+
+#### Changed — CI
+
+- The test job ran with default features only, so every test gated behind
+  `persy` or `fjall` was never *compiled*. Two steps now run them pinned to
+  `--features persy,fjall` — deliberately not `--all-features`, which would
+  also enable `strict-msg-id` and reject the message-id fixtures that encode
+  Gun.js wire behaviour.
+
+#### Security
+
+- `SECURITY.md` now states what the certificate ACL enforces, what it does
+  **not** (no global rejection — the ceiling is per-peer), and the known
+  unfixed gaps.
+- **Not implemented, on purpose:** `wb` (Gun marks it intent-to-deprecate,
+  and it is the only I/O in the check), read policies (`r` parsed and
+  ignored), revocation, and key rotation.
+
+#### Breaking
+
+- Signatures and certificates produced by BEAM before this release do not
+  verify, and never verified under Gun.js either. Wire data signed by a
+  genuine Gun.js peer now verifies for the first time.
+
 ### Future Work — Absence Signaling (NACK)
 
 - **Documented limitation:** BEAM has no protocol-level "not found" (NACK) signal.
@@ -812,7 +907,9 @@ binaries.
 - **Crypto consolidation:** Eliminated ring/jsonwebtoken/jsonwebkey —
   consolidated on p256 + sha2 (already in dependency tree). Single
   verification path instead of two. Gun.js double-hashing semantics
-  preserved (SHA256(SHA256(message))).
+  CLAIMED preserved here (SHA256(SHA256(message))) and **were not** — the
+  consolidation shipped single-hash. Corrected in Unreleased; see the
+  signature hash-depth entry there.
 - **CLI framework:** clap 2.33 → 4.6. New `cli.rs` module (467 lines)
   with derive API. `main.rs` reduced from 354 to 167 lines
   (composition-root pattern). 21 unit tests for CLI argument parsing.
