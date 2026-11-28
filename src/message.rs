@@ -927,10 +927,20 @@ impl Message {
             //
             // with exactly ONE exception, also measured, which is why the
             // `pub` arm below exists: gun's `check.pub` short-circuits when
-            // the child key is `pub` and the value IS the node's own claimed
-            // public key (`sea/index.js:128-131`). A real login sends that
-            // bare, unsigned. Everything else must verify.
-            if child_key == "pub" {
+            // the child key is `pub` AND the soul is EXACTLY `~<pub>` AND the
+            // value IS that key (`sea/index.js:128-131`):
+            //
+            //     if ('pub' === key && '~' + pub === soul) {
+            //       if (val === pub) return eve.to.next(msg)
+            //       return no("Account not same!") }
+            //
+            // A real login sends that bare, unsigned. Everything else must
+            // verify — including a `pub` child in ANY other signed soul.
+            // MEASURED against v0.2020.1241: `abc~def.ghi/pub = "def.ghi"`
+            // -> "Unverified data." (rejected). The soul-shape condition is
+            // therefore load-bearing, not decoration; without it BEAM would
+            // accept a bare `pub` in a soul gun requires a signature for.
+            if child_key == "pub" && node_id.strip_prefix('~') == Some(owner_key) {
                 if value.as_str() == Some(owner_key) {
                     // The account's own id, stated bare. Signed space's one
                     // legitimate non-envelope value.
@@ -2591,6 +2601,30 @@ mod tests {
         assert!(
             Message::try_from(msg, Addr::noop(), false).is_err(),
             "a bare pub key that is not the owner's must be rejected"
+        );
+    }
+
+    /// The bare-`pub` exception is gated on the soul being EXACTLY `~<pub>`.
+    ///
+    /// Gun, `sea/index.js:128-131`:
+    ///     if ('pub' === key && '~' + pub === soul) { ... }
+    ///
+    /// MEASURED against v0.2020.1241: `abc~def.ghi/pub = "def.ghi"` is
+    /// rejected with "Unverified data." — the second `~` segment makes the
+    /// soul signed space, but it is not the account's own graph, so the
+    /// exception does not apply and a full envelope is required.
+    ///
+    /// This test exists because `bare_pub_key_equal_to_owner_is_accepted`
+    /// uses `~abc.def`, which satisfies the soul-shape condition too. A
+    /// guard without this sibling would be free to widen and stay green —
+    /// the fixture could not separate the two designs.
+    #[test]
+    fn bare_pub_child_in_non_owner_signed_soul_is_rejected() {
+        let msg = r##"{"put": {"abc~def.ghi": {"_": {"#": "abc~def.ghi", ">": {"pub": 1700000000000}}, "pub": "def.ghi"}}, "#": "pubmid001"}"##;
+        assert!(
+            Message::try_from(msg, Addr::noop(), false).is_err(),
+            "a bare pub child is only accepted in the soul `~<pub>` itself; \
+             in any other signed soul it must be a full envelope"
         );
     }
 
