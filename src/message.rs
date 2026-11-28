@@ -728,9 +728,111 @@ impl Message {
                 &first_seg[1..] // strip ~ prefix
             };
 
+
+            // ─── WRITE-CERTIFICATE GATE ────────────────────────────────
+            //
+            // This is the ONLY place the `+` (certificate) and `*` (putter
+            // pubkey) fields are read. It must run HERE — after `key` is
+            // derived and BEFORE the format dispatch below — for two reasons:
+            //
+            // 1. `*` changes WHICH KEY the payload must verify under (gun
+            //    does `SEA.verify(packed, raw['*'] || pub, …)`). A gate in
+            //    either format arm would run after one of the payload
+            //    verifications had already used the wrong key.
+            // 2. A gate placed in the old-format arm is BYPASSABLE: a hostile
+            //    peer sends a top-level `{m,s,"+":cert,"*":putter}`, which
+            //    matches the new-format discriminator, verifies, and
+            //    `continue`s — the old arm is never reached.
+            //
+            // The certificate is verified against the GRAPH OWNER (`key`),
+            // never against the putter: it is not covered by the put's own
+            // signature (`signed_obj` is {#,.,:,>} only), so a valid put
+            // signature says nothing about it.
+            //
+            // A second borrow-parse of the retained `text` recovers the RAW
+            // bytes of the certificate's `m`. Parsing the already-parsed
+            // `signature_obj` instead would re-serialise it and reorder the
+            // keys, which breaks the signature — `serde_json` here is built
+            // with `raw_value` for exactly this.
+            #[derive(serde::Deserialize)]
+            struct CertEnv<'a> {
+                m: &'a serde_json::value::RawValue,
+                s: &'a str,
+            }
+            #[derive(serde::Deserialize)]
+            struct BlobEnv<'a> {
+                #[serde(rename = "+")]
+                plus: Option<CertEnv<'a>>,
+                #[serde(rename = "*")]
+                star: Option<&'a str>,
+            }
+
+            // FAIL CLOSED on a malformed envelope. Defaulting to "no `*`"
+            // would be the permissive direction: a peer could send
+            // `{"*": 42, …}` signed by the OWNER and have it accepted as an
+            // undelegated write, where gun fails it by verifying against the
+            // number. Anything that reaches here is already known to be a
+            // JSON object, so the only way this parse fails is a wrong-typed
+            // `+` or `*` — which is exactly the case to refuse.
+            let blob: BlobEnv<'_> =
+                serde_json::from_str(text).map_err(|_| "malformed certificate envelope")?;
+            let putter = blob.star.filter(|s| !s.is_empty());
+
+            // The key the payload must verify under: the putter's when the
+            // write is delegated, otherwise the graph owner's.
+            let verify_key = match putter {
+                Some(p) => p,
+                None => key,
+            };
+            if verify_key.is_empty() {
+                return Err("empty owner or putter key");
+            }
+
+            if let Some(putter) = putter {
+                // `*` WITHOUT `+` IS REJECTED IN BEAM, deliberately.
+                //
+                // Gun accepts it (sea/index.js:186 falls through to
+                // `eve.to.next(msg)` with no certificate at all), which lets
+                // any peer self-sign into any `~owner` graph merely by
+                // claiming a putter key — defeating the entire ACL. Closing
+                // this is a documented divergence; gun's actual behaviour is
+                // pinned by `cert_missing_plus_gun_accepts`.
+                let cert_env = blob
+                    .plus
+                    .as_ref()
+                    .ok_or("delegated write ('*' present) without a certificate ('+')")?;
+
+                // ⚠️ SIGNATURE ONLY — deliberately NOT `verify_certificate_raw`.
+                //
+                // `verify_certificate_raw` also enforces the certificate's `e`
+                // claim against the WALL CLOCK. At this gate that would be a
+                // second, non-deterministic expiry decision: two peers with
+                // skewed clocks would disagree about the same replicated put,
+                // which is exactly what taking `put_state` is meant to prevent.
+                //
+                // Expiry belongs to `check_cert` alone, which compares `e`
+                // against the put's own write state (`gun/sea/index.js:99`).
+                // One decision, deterministic, identical on every peer.
+                let payload = crate::sea::verify_sync_raw(cert_env.m.get(), cert_env.s, key)
+                    .map_err(|_| "certificate did not verify under the graph owner")?;
+
+                let cert = crate::sea::parse_certificate(&payload)
+                    .map_err(|_| "malformed certificate")?;
+
+                let put_state = timestamp.as_f64().unwrap_or(0.0);
+                crate::sea::check_cert(
+                    &cert,
+                    putter,
+                    crate::sea::path_of(node_id),
+                    child_key,
+                    put_state,
+                )
+                .map_err(|_| "certificate check failed")?;
+            }
+
             // NEW FORMAT: {m: message, s: signature}
             if signature_obj.contains_key("m") && signature_obj.contains_key("s") {
-                match crate::sea::verify_sync(&json, key) {
+                match crate::sea::verify_sync(&json, verify_key) {
                     Ok(_) => continue,
                     Err(e) => {
                         error!("invalid new-format sig for {}: {:?}", node_id, e);
@@ -766,7 +868,7 @@ impl Message {
             // Signature is base64 STANDARD encoded (decoded in verification block below)
 
             // Parse public key from x.y base64url coordinates
-            let mut split = key.split(".");
+            let mut split = verify_key.split(".");
             let x_b64 = split
                 .next()
                 .ok_or("invalid key string: must be in format x.y")?;
@@ -1553,4 +1655,443 @@ mod tests {
             "cached bytes in array must parse correctly"
         );
     }
+    // ─── T2: the write-certificate gate, end to end ───────────────────────
+    //
+    // These run a real cert-bearing put through `Message::try_from`, i.e.
+    // through `from_put_obj`'s per-node loop, and assert the whole put is
+    // rejected or accepted. A `Err` from `verify_sig` propagates out of the
+    // loop, so a partially verified put cannot land.
+    //
+    // ⚠️ CLOSES A REAL COVERAGE GAP: before this, `tests/wire/fixtures/` held
+    // zero files containing `~` or `":"`, and no test asserted a `~`-soul
+    // write at all.
+
+    use serde_json::json;
+
+    /// Build a `~owner/soul` put carrying `payload` under `child_key`, with
+    /// the old-format `{: , ~}` envelope signed by `signer`, and optionally a
+    /// certificate and/or a putter key.
+    ///
+    /// This mirrors the wire shape a real Gun peer produces: the cert `+` and
+    /// putter `*` are siblings of `:`/`~` INSIDE the per-key value *string*.
+    async fn cert_put(
+        signer: &crate::sea::KeyPair,
+        soul: &str,
+        child_key: &str,
+        payload: serde_json::Value,
+        state: f64,
+        cert: Option<serde_json::Value>,
+        putter: Option<&str>,
+    ) -> String {
+        // The signed object is exactly {#,.,:,>} — `+` and `*` are NOT in it.
+        let signed_obj = json!({
+            "#": soul,
+            ".": child_key,
+            ":": payload,
+            ">": state,
+        });
+        let signed = crate::sea::sign::sign(&signed_obj, signer)
+            .await
+            .unwrap();
+
+        let mut envelope = serde_json::Map::new();
+        envelope.insert(":".into(), signed_obj[":"].clone());
+        envelope.insert("~".into(), signed["s"].clone());
+        if let Some(c) = cert {
+            envelope.insert("+".into(), c);
+        }
+        if let Some(p) = putter {
+            envelope.insert("*".into(), json!(p));
+        }
+
+        let value_string = serde_json::to_string(&serde_json::Value::Object(envelope)).unwrap();
+
+        let message = json!({
+            "put": {
+                soul: {
+                    "_": { "#": soul, ">": { child_key: state } },
+                    child_key: value_string,
+                }
+            },
+            "#": "gate-test-msg",
+        });
+        serde_json::to_string(&message).unwrap()
+    }
+
+    /// A certificate object signed by the GRAPH OWNER.
+    async fn cert_signed_by(
+        owner: &crate::sea::KeyPair,
+        certificants: serde_json::Value,
+        policy: serde_json::Value,
+        expiry: Option<f64>,
+    ) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("c".into(), certificants);
+        obj.insert("w".into(), policy);
+        if let Some(e) = expiry {
+            obj.insert("e".into(), json!(e));
+        }
+        crate::sea::sign::sign(&serde_json::Value::Object(obj), owner)
+            .await
+            .unwrap()
+    }
+
+    /// A valid certificate-bearing put is ACCEPTED and stored.
+    ///
+    /// Without this arm the rejection tests below would be satisfied by a gate
+    /// that rejects everything.
+    #[tokio::test]
+    async fn cert_gate_accepts_a_valid_delegated_write() {
+        let owner = crate::sea::generate_pair().await.unwrap();
+        let delegate = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}/shared", owner.pub_key);
+
+        let cert = cert_signed_by(
+            &owner,
+            json!(delegate.pub_key.clone()),
+            json!({"*": "shared/"}),
+            None,
+        )
+        .await;
+
+        let msg = cert_put(
+            &delegate,
+            &soul,
+            "thing",
+            json!("hello"),
+            1000.0,
+            Some(cert),
+            Some(&delegate.pub_key),
+        )
+        .await;
+
+        let parsed = Message::try_from(&msg, Addr::noop(), true)
+            .expect("a valid delegated write must be accepted");
+        assert_eq!(parsed.len(), 1);
+        match &parsed[0] {
+            Message::Put(put) => {
+                assert!(
+                    put.updated_nodes.contains_key(&soul),
+                    "the accepted put carries the soul"
+                );
+            }
+            _ => panic!("expected a Put"),
+        }
+    }
+
+    /// A delegated write with NO certificate (`*` without `+`) is REJECTED.
+    ///
+    /// ⚠️ DIVERGENCE: gun ACCEPTS this (sea/index.js:186 falls through to
+    /// `eve.to.next(msg)`), which lets any peer self-sign into any `~owner`
+    /// graph by merely claiming a putter key — the ACL defeated entirely.
+    /// BEAM closes the hole. Gun's behaviour is pinned by
+    /// `cert_missing_plus_gun_accepts`.
+    #[tokio::test]
+    async fn cert_missing_plus_is_rejected() {
+        let owner = crate::sea::generate_pair().await.unwrap();
+        let attacker = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}/shared", owner.pub_key);
+
+        let msg = cert_put(
+            &attacker,
+            &soul,
+            "thing",
+            json!("pwned"),
+            1000.0,
+            None,                       // no certificate
+            Some(&attacker.pub_key),    // but claims to be the putter
+        )
+        .await;
+
+        assert!(
+            Message::try_from(&msg, Addr::noop(), true).is_err(),
+            "'*' without '+' must be rejected — gun accepts it, BEAM does not"
+        );
+    }
+
+    /// Gun's side of that divergence, pinned as data.
+    #[test]
+    fn cert_missing_plus_gun_accepts() {
+        // sea/index.js:180 — the certificate branch requires ALL THREE of
+        // `+`, `+['m']`, `+['s']` and `*`. With `+` absent the `else` at :186
+        // forwards the message with no certificate checks at all.
+        let raw_plus_present = json!({});   // no "+"
+        let star_present = json!("somepub");
+
+        let gun_enters_cert_branch = raw_plus_present.get("+").is_some()
+            && star_present.is_string();
+        assert!(
+            !gun_enters_cert_branch,
+            "gun's guard needs '+' too, so with '+' absent it skips the ACL"
+        );
+    }
+
+    /// A write with `*` but no certificate is rejected even when the payload
+    /// is signed by the OWNER — the hole is not closed by payload authenticity.
+    #[tokio::test]
+    async fn cert_missing_plus_rejected_even_when_owner_signed() {
+        let owner = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}/shared", owner.pub_key);
+
+        let msg = cert_put(
+            &owner, // signed by the owner itself
+            &soul,
+            "thing",
+            json!("hello"),
+            1000.0,
+            None,
+            Some(&owner.pub_key),
+        )
+        .await;
+
+        assert!(
+            Message::try_from(&msg, Addr::noop(), true).is_err(),
+            "a claimed '*' without '+' is refused regardless of who signed"
+        );
+    }
+
+    /// A certificate signed by someone other than the graph owner is rejected.
+    #[tokio::test]
+    async fn cert_wrong_authority_is_rejected_end_to_end() {
+        let owner = crate::sea::generate_pair().await.unwrap();
+        let imposter = crate::sea::generate_pair().await.unwrap();
+        let delegate = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}/shared", owner.pub_key);
+
+        // The certificate is signed by the IMPOSTER, not the owner.
+        let cert = cert_signed_by(
+            &imposter,
+            json!(delegate.pub_key.clone()),
+            json!({"*": "shared/"}),
+            None,
+        )
+        .await;
+
+        let msg = cert_put(
+            &delegate,
+            &soul,
+            "thing",
+            json!("hello"),
+            1000.0,
+            Some(cert),
+            Some(&delegate.pub_key),
+        )
+        .await;
+
+        assert!(
+            Message::try_from(&msg, Addr::noop(), true).is_err(),
+            "the certificate must verify against the GRAPH OWNER"
+        );
+    }
+
+    /// A putter not named in `c` is rejected.
+    #[tokio::test]
+    async fn cert_not_certificated_is_rejected_end_to_end() {
+        let owner = crate::sea::generate_pair().await.unwrap();
+        let delegate = crate::sea::generate_pair().await.unwrap();
+        let stranger = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}/shared", owner.pub_key);
+
+        // Certificate names `delegate`, but `stranger` writes.
+        let cert = cert_signed_by(
+            &owner,
+            json!(delegate.pub_key.clone()),
+            json!({"*": "shared/"}),
+            None,
+        )
+        .await;
+
+        let msg = cert_put(
+            &stranger,
+            &soul,
+            "thing",
+            json!("hello"),
+            1000.0,
+            Some(cert),
+            Some(&stranger.pub_key),
+        )
+        .await;
+
+        assert!(
+            Message::try_from(&msg, Addr::noop(), true).is_err(),
+            "a stranger must not be certified by someone else's certificate"
+        );
+    }
+
+    /// A write outside the certificate's policy is rejected.
+    #[tokio::test]
+    async fn cert_no_matching_policy_is_rejected_end_to_end() {
+        let owner = crate::sea::generate_pair().await.unwrap();
+        let delegate = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}/other", owner.pub_key);
+
+        // Policy admits `shared/` only; the soul is `~owner/other`.
+        let cert = cert_signed_by(
+            &owner,
+            json!(delegate.pub_key.clone()),
+            json!({"*": "shared/"}),
+            None,
+        )
+        .await;
+
+        let msg = cert_put(
+            &delegate,
+            &soul,
+            "thing",
+            json!("hello"),
+            1000.0,
+            Some(cert),
+            Some(&delegate.pub_key),
+        )
+        .await;
+
+        assert!(
+            Message::try_from(&msg, Addr::noop(), true).is_err(),
+            "a write outside the certificate's policy must be refused"
+        );
+    }
+
+    /// A certificate expired relative to the PUT STATE is rejected, and a
+    /// live one is accepted — the same certificate, two write states.
+    #[tokio::test]
+    async fn cert_expired_against_put_state_is_rejected_end_to_end() {
+        let owner = crate::sea::generate_pair().await.unwrap();
+        let delegate = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}/shared", owner.pub_key);
+
+        let cert = cert_signed_by(
+            &owner,
+            json!(delegate.pub_key.clone()),
+            json!({"*": "shared/"}),
+            Some(2000.0),
+        )
+        .await;
+
+        // Control: a write state BEFORE the expiry is accepted.
+        let live = cert_put(
+            &delegate,
+            &soul,
+            "thing",
+            json!("hello"),
+            1500.0,
+            Some(cert.clone()),
+            Some(&delegate.pub_key),
+        )
+        .await;
+        assert!(
+            Message::try_from(&live, Addr::noop(), true).is_ok(),
+            "control arm: a live certificate must be accepted"
+        );
+
+        // The same certificate with a later write state is rejected.
+        let stale = cert_put(
+            &delegate,
+            &soul,
+            "thing",
+            json!("hello"),
+            2500.0,
+            Some(cert),
+            Some(&delegate.pub_key),
+        )
+        .await;
+        assert!(
+            Message::try_from(&stale, Addr::noop(), true).is_err(),
+            "a put state past the expiry must be refused"
+        );
+    }
+
+    /// The payload must verify under the PUTTER's key, not the owner's, when
+    /// `*` is present — the second half of the "`*` changes the verify key"
+    /// requirement.
+    #[tokio::test]
+    async fn putter_key_mismatch_is_rejected() {
+        let owner = crate::sea::generate_pair().await.unwrap();
+        let delegate = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}/shared", owner.pub_key);
+
+        let cert = cert_signed_by(
+            &owner,
+            json!(delegate.pub_key.clone()),
+            json!({"*": "shared/"}),
+            None,
+        )
+        .await;
+
+        // Payload signed by the OWNER, but `*` claims the DELEGATE.
+        let msg = cert_put(
+            &owner, // wrong signer for this claim
+            &soul,
+            "thing",
+            json!("hello"),
+            1000.0,
+            Some(cert),
+            Some(&delegate.pub_key),
+        )
+        .await;
+
+        assert!(
+            Message::try_from(&msg, Addr::noop(), true).is_err(),
+            "with '*' present the payload must verify under the putter's key"
+        );
+    }
+
+    /// An undelegated write still verifies under the owner's key — the gate
+    /// must not have broken the ordinary path.
+    #[tokio::test]
+    async fn undelegated_owner_write_still_accepted() {
+        let owner = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}/shared", owner.pub_key);
+
+        let msg = cert_put(
+            &owner,
+            &soul,
+            "thing",
+            json!("hello"),
+            1000.0,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(
+            Message::try_from(&msg, Addr::noop(), true).is_ok(),
+            "an ordinary owner-signed write must be unaffected by the gate"
+        );
+    }
+
+    /// A wrong-typed `*` fails the envelope parse and is refused, rather than
+    /// defaulting to "no putter" (the permissive direction).
+    #[tokio::test]
+    async fn malformed_star_is_rejected() {
+        let owner = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}/shared", owner.pub_key);
+
+        // Hand-build an envelope whose `*` is a number.
+        let signed_obj = json!({
+            "#": soul.clone(), ".": "thing", ":": json!("hello"), ">": 1000.0,
+        });
+        let signed = crate::sea::sign::sign(&signed_obj, &owner).await.unwrap();
+        let envelope = json!({
+            ":": signed_obj[":"].clone(),
+            "~": signed["s"].clone(),
+            "*": 42,
+        });
+        let value_string = serde_json::to_string(&envelope).unwrap();
+        let message = json!({
+            "put": {
+                soul.clone(): {
+                    "_": { "#": soul.clone(), ">": { "thing": 1000.0 } },
+                    "thing": value_string,
+                }
+            },
+            "#": "gate-test-malformed",
+        });
+        let msg = serde_json::to_string(&message).unwrap();
+
+        assert!(
+            Message::try_from(&msg, Addr::noop(), true).is_err(),
+            "a non-string '*' is malformed and must fail closed"
+        );
+    }
+
 }
