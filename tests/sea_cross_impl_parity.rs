@@ -22,6 +22,11 @@
 //!   The shallow `{c,w}` shape serialises accidentally-alphabetically on both
 //!   sides and would pass while production fails; it is deliberately NOT used.
 //! - **D** A forged signature is rejected by BOTH.
+//! - **E** Certificate interoperability, both directions: a BEAM single-
+//!   certificant cert is certified under GUN'S OWN predicate, and a gun
+//!   bare-string cert is certified by BEAM's `is_certified`. C proves the
+//!   signatures cross; E proves the `c` CLAIM crosses, which is a different
+//!   question and was broken independently.
 //!
 //! # These tests are `#[ignore]`d
 //!
@@ -40,7 +45,10 @@
 //! Once green this is the guard that any future change to `sea::sign`,
 //! `sea::verify`, or `sea::certify` did not silently break wire compatibility.
 
-use beam::sea::{certify, generate_pair, sign, verify_certificate_raw, verify_sync_raw, KeyPair};
+use beam::sea::{
+    certify, generate_pair, is_pubkey_certified, sign, verify_certificate_raw, verify_sync_raw,
+    KeyPair,
+};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -364,6 +372,153 @@ async fn direction_c2_gun_certifies_beam_verifies() {
         verified["c"],
         json!("*"),
         "certificants changed (gun collapses a 1-element array to a bare string)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Direction E -- certificate INTEROPERABILITY, both directions
+// ---------------------------------------------------------------------------
+//
+// Direction C proves each side can *verify the other's signature*. It does NOT
+// prove that either side's `c` claim is READABLE by the other's membership
+// test. Before this change it was not:
+//
+//   - BEAM always emitted `c: [...]`, and gun's test is
+//     `data.c === certificant || data.c.indexOf('*' || certificant) > -1`.
+//     `'*' || certificant` is `'*'`, so against an array of names both arms
+//     are false: gun certified NOBODY from a BEAM certificate.
+//   - BEAM's `is_certified` read `c.as_array()` only, so it rejected every
+//     certificate gun actually emits (a bare string for one certificant).
+//
+// These two tests assert the interop itself, using gun's own predicate via the
+// probe's `certifies` op rather than a paraphrase written on the Rust side.
+
+/// ⭐ Direction E1 — a BEAM single-certificant certificate is accepted by GUN'S
+/// OWN membership expression.
+///
+/// This is the assertion the defect would have failed: before the fix BEAM
+/// emitted `c: ["<pub>"]`, gun's predicate returned false, and a delegated write
+/// from a BEAM-issued certificate was rejected by every gun peer.
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_e1_beam_single_cert_certifies_under_gun_predicate() {
+    // Gun's key material, so the certificate is one gun would actually hold.
+    let (pub_key, priv_key) = gun_pair();
+    let authority = signing_pair(&pub_key, &priv_key);
+
+    let delegate = generate_pair().await.expect("BEAM pair");
+
+    let cert = certify(
+        &[delegate.pub_key.clone()],
+        Some(&json!({"w": "shared/"})),
+        &authority,
+    )
+    .await
+    .expect("BEAM certify");
+
+    let m = cert["m"].as_str().expect("cert m is a string");
+    let s = cert["s"].as_str().expect("cert s is a string");
+
+    // Step 1: gun verifies the signature over the bytes BEAM signed.
+    let verified = run_probe(&json!({"op": "verify", "pub": pub_key, "m": serde_json::from_str::<Value>(m).unwrap(), "s": s}));
+    assert_eq!(
+        verified["ok"],
+        json!(true),
+        "gun.js REJECTED a BEAM certificate signature -- Direction E1 broken. probe: {verified}"
+    );
+
+    // Step 2: the payload gun parsed carries `c` as a BARE STRING.
+    let gun_belief = &verified["raw"];
+    assert_eq!(
+        gun_belief["c"],
+        json!(delegate.pub_key),
+        "gun parsed c as something other than the bare certificant string -- \
+         BEAM is still emitting an array. probe: {verified}"
+    );
+
+    // Step 3: THE ASSERTION THAT MATTERS -- gun's own predicate certifies the
+    // delegate from the certificate BEAM issued.
+    let judged = run_probe(&json!({
+        "op": "certifies",
+        "cert": gun_belief.clone(),
+        "certificant": delegate.pub_key,
+    }));
+    assert_eq!(
+        judged["certifies"],
+        json!(true),
+        "GUN'S OWN PREDICATE says a BEAM-issued single-certificant certificate \
+         certifies NOBODY -- the issuance half of E1 is broken. \
+         c={:?} c_is_array={:?} probe={judged}",
+        judged["c"],
+        judged["c_is_array"]
+    );
+
+    // Control: the same predicate must still DENY a key that was not certified.
+    let stranger = generate_pair().await.expect("BEAM pair");
+    let denied = run_probe(&json!({
+        "op": "certifies",
+        "cert": gun_belief.clone(),
+        "certificant": stranger.pub_key,
+    }));
+    assert_eq!(
+        denied["certifies"],
+        json!(false),
+        "gun's predicate certified an UNCERTIFICATED key -- the control failed, \
+         so the assertion above proves nothing. probe={denied}"
+    );
+}
+
+/// ⭐ Direction E2 — a GUN-issued certificate is accepted by BEAM's
+/// `is_certified`.
+///
+/// Gun emits `c` as a bare string for a single certificant. Before the fix
+/// BEAM's `is_certified` did `.and_then(|c| c.as_array())`, which is `None` for
+/// a string, so it returned false for every real gun certificate.
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_e2_gun_cert_is_certified_by_beam() {
+    let pair = generate_pair().await.expect("BEAM pair");
+
+    // A certificate gun issues for exactly ONE certificant -- the shape that
+    // exercises the bare-string branch.
+    let request = json!({
+        "op": "certify",
+        "pub": pair.pub_key,
+        "priv": pair.priv_key,
+        "certificants": [pair.pub_key.clone()],
+        "policy": {"write": "shared/write"},
+        "opt": {"expiry": FAR_FUTURE_MS},
+    });
+    let signed = run_probe(&request);
+    let m_text = signed["m_text"].as_str().expect("probe m_text");
+    let s = signed["s"].as_str().expect("probe s");
+
+    // First pin what gun actually emitted, so a future gun change is a named
+    // failure here rather than a mysterious `is_certified` disagreement.
+    let parsed: Value = serde_json::from_str(m_text).expect("cert m parses");
+    assert_eq!(
+        parsed["c"],
+        json!(pair.pub_key),
+        "gun no longer emits a bare string for a single certificant -- \
+         re-derive the interop argument before trusting this harness. m={m_text}"
+    );
+
+    let payload = verify_certificate_raw(m_text, s, &pair.pub_key)
+        .expect("BEAM rejected a genuine gun single-certificant certificate");
+
+    // THE ASSERTION THAT MATTERS -- BEAM certifies the real gun certificant.
+    assert!(
+        is_pubkey_certified(&payload, &pair.pub_key),
+        "BEAM's is_certified REJECTED a gun-issued bare-string certificate -- \
+         the consumption half of E2 is broken. c={:?}",
+        payload["c"]
+    );
+
+    // Control: an uncertificated key must still be denied.
+    let stranger = generate_pair().await.expect("BEAM pair");
+    assert!(
+        !is_pubkey_certified(&payload, &stranger.pub_key),
+        "BEAM certified an UNCERTIFICATED key -- the control failed"
     );
 }
 

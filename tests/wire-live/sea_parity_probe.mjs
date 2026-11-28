@@ -12,6 +12,7 @@
  *   sign_single_hash -> { pub, m_text, s }   (SHA256(m) once — NOT Gun's shape)
  *   verify           -> { ok, raw }
  *   certify          -> { pub, m, m_text, s }
+ *   certifies        -> { certifies, c, c_is_array }  (gun's own `c` predicate)
  *
  * IMPORTANT -- SEA.certify's INPUT field names differ from its OUTPUT names.
  * The policy is read from `policy.read` / `policy.write` and emitted as `r`/`w`.
@@ -121,6 +122,37 @@ try {
         Object.assign({ raw: 1 }, req.opt || {}),
       );
       out = { pub: req.pub, m: env.m, m_text: await envelopeText(env.m), s: env.s };
+      break;
+    }
+    case 'certifies': {
+      // Evaluate GUN'S OWN membership expression over a certificate payload.
+      //
+      // Reproduced verbatim from gun/sea/index.js:102 so that a BEAM-issued
+      // certificate is judged by the exact predicate a gun peer runs, not by a
+      // paraphrase of it written on the Rust side:
+      //
+      //   data.c === certificant || data.c.indexOf('*' || certificant) > -1
+      //
+      // `'*' || certificant` evaluates to `'*'`, so the right-hand arm is
+      // `data.c.indexOf('*')` for EVERY certificant. That is precisely why a
+      // single-element ARRAY certifies nobody in gun: indexOf('*') on
+      // ["someone"] is -1 on both arms.
+      const data = req.cert;
+      const certificant = req.certificant;
+      try {
+        out = {
+          certifies: !!(data.c && (data.c === certificant || data.c.indexOf('*' || certificant) > -1)),
+          c: data.c,
+          c_is_array: Array.isArray(data.c),
+        };
+      } catch (e) {
+        out = {
+          certifies: false,
+          c: data.c,
+          c_is_array: Array.isArray(data.c),
+          threw: String(e && e.message ? e.message : e),
+        };
+      }
       break;
     }
     default:
