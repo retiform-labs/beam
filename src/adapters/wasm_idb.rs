@@ -375,6 +375,15 @@ impl WasmIdbStorage {
         // Write through to IndexedDB (async, fire-and-forget)
         if let Some(db) = &self.db {
             for (node_id, update_data) in put.updated_nodes.iter() {
+                // Skip control node ids here too. The cache loop above
+                // already skips them, so for the adapters that read the
+                // cache this would otherwise serialise an
+                // `unwrap_or_default()` EMPTY node and materialise mesh
+                // machinery on disk as user data. See
+                // crate::lww::is_control_node_id.
+                if crate::lww::is_control_node_id(node_id) {
+                    continue;
+                }
                 let serialized = WasmIdbStorage::serialize_children(update_data);
                 let tx = match db
                     .transaction_with_str_and_mode(&self.store_name, IdbTransactionMode::Readwrite)
@@ -456,6 +465,15 @@ impl WasmIdbStorage {
         if let Some(db) = &self.db {
             for put in batch.puts.iter() {
                 for (node_id, update_data) in put.updated_nodes.iter() {
+                    // Skip control node ids here too. The cache loop above
+                    // already skips them, so for the adapters that read the
+                    // cache this would otherwise serialise an
+                    // `unwrap_or_default()` EMPTY node and materialise mesh
+                    // machinery on disk as user data. See
+                    // crate::lww::is_control_node_id.
+                    if crate::lww::is_control_node_id(node_id) {
+                        continue;
+                    }
                     let serialized = WasmIdbStorage::serialize_children(update_data);
                     let tx = match db.transaction_with_str_and_mode(
                         &self.store_name,

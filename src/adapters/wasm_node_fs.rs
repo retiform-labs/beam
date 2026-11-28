@@ -320,6 +320,14 @@ impl WasmNodeFsStorage {
         // Write through to disk (async, fire-and-forget)
         if self.db_ready.load(Ordering::SeqCst) {
             for (node_id, _update_data) in put.updated_nodes.iter() {
+                // Skip control node ids here too. The cache loop above
+                // already skips them; this loop reads the CACHE and
+                // serialises it, so an unguarded iteration writes an
+                // `unwrap_or_default()` EMPTY node for `_ack` &c. and
+                // materialises mesh machinery on disk as user data.
+                if crate::lww::is_control_node_id(node_id) {
+                    continue;
+                }
                 // `_update_data` is intentionally unused — we read the
                 // merged value from the cache rather than the individual
                 // update, because the cache contains the full merged state.
@@ -378,6 +386,14 @@ impl WasmNodeFsStorage {
         if self.db_ready.load(Ordering::SeqCst) {
             for put in batch.puts.iter() {
                 for (node_id, _update_data) in put.updated_nodes.iter() {
+                // Skip control node ids here too. The cache loop above
+                // already skips them; this loop reads the CACHE and
+                // serialises it, so an unguarded iteration writes an
+                // `unwrap_or_default()` EMPTY node for `_ack` &c. and
+                // materialises mesh machinery on disk as user data.
+                if crate::lww::is_control_node_id(node_id) {
+                    continue;
+                }
                     // `_update_data` is intentionally unused here — we
                     // read from the cache (which already contains the
                     // merged result) rather than the individual update.
