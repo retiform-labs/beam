@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { copyFileSync, existsSync, mkdirSync } from 'fs';
 
-const BASE_URL = 'http://127.0.0.1:8080';
+const BASE_URL = 'http://127.0.0.1:8137';
 
 test.beforeAll(async () => {
   // Copy WASM assets into the test serving directory (browser-test/)
