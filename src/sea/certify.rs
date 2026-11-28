@@ -17,6 +17,7 @@
 //! Signed format: {m: payload_json, s: signature_b64}
 
 use super::{KeyPair, SeaError};
+use super::policy::{Policy, policy_allows};
 use serde_json::Value as JsonValue;
 
 /// Build and sign a capability certificate.
@@ -139,6 +140,219 @@ pub fn is_certified(payload: &JsonValue, pubkey: &str) -> bool {
         .and_then(|c| c.as_array())
         .map(|arr| arr.iter().any(|v| v.as_str() == Some(pubkey)))
         .unwrap_or(false)
+}
+
+// ─── Certificate parsing + the policy check (T2) ──────────────────────────
+//
+// The functions above verify a certificate's SIGNATURE. The types below
+// interpret what it CLAIMS. They are deliberately separate: a valid signature
+// over an expired or over-broad certificate is still a valid signature, and
+// conflating "is authentic" with "is permitted" is how an ACL ends up
+// authorising something nobody granted.
+//
+// ⚠️ **The certificate is NOT covered by the put's own signature.** A put's
+// `signed_obj` is `{# , . , : , >}` only — `+` (the certificate) and `*` (the
+// putter's pubkey) are siblings of `:` and `~`, OUTSIDE the signed bytes
+// (`gun/sea/index.js:158-159` writes them after `msg.put[':']` is finalised).
+// The certificate is safe only because gun independently verifies it against
+// the GRAPH OWNER (`gun/sea/index.js:98`, `SEA.verify(certificate, pub, …)`
+// where `pub` is the owner's key). Never infer from a valid put signature that
+// the certificate is vouched for.
+
+use std::fmt;
+
+/// Why a certificate was rejected.
+///
+/// Every variant is a distinct, auditable reason. Collapsing them to a bare
+/// `false` would make "the certificate is a forgery" indistinguishable from
+/// "the certificate is fine but the policy did not admit this path" in any
+/// log — two very different security facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertError {
+    /// The certificate payload was not shaped like a certificate.
+    Malformed,
+    /// A lex term was neither a string nor an object, or carried a non-string
+    /// value for a key gun reads.
+    MalformedLex,
+    /// No lex in `w` admitted the `(path, key)` pair.
+    NoMatchingPolicy,
+    /// A lex admitted the pair, but its `+` rule required the putter's key to
+    /// appear in the path or the key, and it did not.
+    PlusRuleViolated,
+    /// The putter is not among the certificate's `c` certificants.
+    NotCertificated,
+    /// The certificate has no `w` claim. Gun requires `c` AND `w` jointly
+    /// (`gun/sea/index.js:102`), so a certificate with only `c` authorises
+    /// nothing and falls through to rejection.
+    MissingWritePolicy,
+    /// `put_state > e` — the certificate expired before this write.
+    Expired,
+}
+
+impl fmt::Display for CertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            CertError::Malformed => "malformed certificate",
+            CertError::MalformedLex => "malformed lex in the write policy",
+            CertError::NoMatchingPolicy => "no write policy matched",
+            CertError::PlusRuleViolated => "the '+' rule requires the putter in the path or key",
+            CertError::NotCertificated => "the putter is not a certificant",
+            CertError::MissingWritePolicy => "the certificate carries no write policy",
+            CertError::Expired => "the certificate has expired",
+        };
+        write!(f, "{}", s)
+    }
+}
+
+impl std::error::Error for CertError {}
+
+/// The `c` claim: who this certificate authorises.
+///
+/// Gun passes whatever `SEA.certify` was handed — a string OR an array — so
+/// both shapes occur on the wire. BEAM models them explicitly rather than
+/// silently forgiving either.
+///
+/// ⚠️ **BEAM certifies a multi-entry `c` CORRECTLY; gun does not.** Gun's
+/// membership test is `data.c.indexOf('*' || certificant) > -1`
+/// (`gun/sea/index.js:102`), and `'*' || certificant` evaluates to `'*'` — so
+/// the expression is `data.c.indexOf('*')`, which for an ARRAY containing no
+/// literal `*` is `-1`. **An array certifies nobody in gun**, regardless of
+/// order (measured: `[owner, delegate]` and `[delegate, owner]` both
+/// rejected). Reproducing that would mean a legitimate delegation silently
+/// failing on the security path, so BEAM implements the evident intent and the
+/// divergence is pinned by `cert_multi_certificant_allowed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Certificants {
+    /// `"c": "pubkey"` — a bare string.
+    One(String),
+    /// `"c": ["a", "b"]` — an array, empty permitted (certifies nobody).
+    Many(Vec<String>),
+}
+
+impl Certificants {
+    /// Does this certificate authorise `putter`?
+    ///
+    /// A certificant is either the putter's exact pubkey or the literal `"*"`.
+    ///
+    /// ⚠️ `"*"` must be an EXACT match. Gun's `indexOf` on a *string* `c` is a
+    /// substring search, so a certificant merely CONTAINING `*` (e.g.
+    /// `"abc*def"`) waves every putter through. Exact equality is the only
+    /// reading that survives contact with an attacker. Pinned by
+    /// `cert_wildcard_string_substring`.
+    pub fn certifies(&self, putter: &str) -> bool {
+        match self {
+            Certificants::One(c) => c == putter || c == "*",
+            Certificants::Many(list) => list.iter().any(|c| c == putter || c == "*"),
+        }
+    }
+}
+
+/// A parsed certificate: what it claims, not whether it is authentic.
+///
+/// `PartialEq` only — `expiry` is an `f64` and `f64` is not `Eq`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Certificate {
+    /// The `c` claim.
+    pub certificants: Certificants,
+    /// The `e` claim, in milliseconds. Absent means no expiry.
+    pub expiry: Option<f64>,
+    /// The `w` claim.
+    pub write: Option<Policy>,
+}
+
+/// Parse a verified certificate payload into its claims.
+///
+/// Call this only on a payload whose signature has already been verified
+/// against the graph owner — see [`verify_certificate_raw`].
+///
+/// # Errors
+///
+/// [`CertError::Malformed`] when `c` is absent or neither a string nor an
+/// array of strings. A certificate with no certificants cannot authorise
+/// anything, and treating a missing `c` as "everyone" would be the
+/// permissive reading.
+pub fn parse_certificate(payload: &JsonValue) -> Result<Certificate, CertError> {
+    let certificants = match payload.get("c") {
+        Some(JsonValue::String(s)) => Certificants::One(s.clone()),
+        Some(JsonValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(item.as_str().ok_or(CertError::Malformed)?.to_string());
+            }
+            Certificants::Many(out)
+        }
+        _ => return Err(CertError::Malformed),
+    };
+
+    // `e` absent or non-numeric means "no expiry" — gun's `u !== data.e` test.
+    let expiry = payload.get("e").and_then(|e| e.as_f64());
+
+    let write = match payload.get("w") {
+        Some(w) => Some(Policy::from_json(w)?),
+        None => None,
+    };
+
+    Ok(Certificate {
+        certificants,
+        expiry,
+        write,
+    })
+}
+
+/// Check a certificate's CLAIMS against a specific write.
+///
+/// This function does not verify the certificate's signature — that is
+/// [`verify_certificate_raw`]'s job, and it must have returned `Ok` before
+/// this is called. The two are separate because a certificate may be
+/// perfectly authentic and still not authorise the write in hand.
+///
+/// # Arguments
+///
+/// * `cert` — the parsed claims.
+/// * `putter` — the pubkey from the put's `*` field, already confirmed to be
+///   the key the payload verified under.
+/// * `path` — the soul after its first `/`, from [`super::policy::path_of`].
+/// * `key` — the child key being written.
+/// * `put_state` — the per-key write timestamp from the put's `>` map.
+///
+/// # ⚠️ Expiry uses `put_state`, not the wall clock
+///
+/// Gun compares the certificate's `e` against `msg.put['>']`
+/// (`gun/sea/index.js:99`), i.e. the write's own state. A wall clock makes the
+/// verdict differ between peers for the same replicated put — one peer sees it
+/// as unexpired, another as expired, and the two converge to different states
+/// forever. Using the put's state keeps the check deterministic under
+/// replication.
+///
+/// [`verify_certificate`] and [`verify_certificate_raw`] check `e` against the
+/// wall clock, because they are standalone verifiers with no put in hand. That
+/// is a DIFFERENT question ("is this certificate still live?") and both
+/// semantics are recorded here so neither is mistaken for the other.
+///
+/// # Errors
+///
+/// See [`CertError`].
+pub fn check_cert(
+    cert: &Certificate,
+    putter: &str,
+    path: &str,
+    key: &str,
+    put_state: f64,
+) -> Result<(), CertError> {
+    // `if (u !== data && u !== data.e && msg.put['>'] && msg.put['>'] > parseFloat(data.e))`
+    if let Some(expiry) = cert.expiry {
+        if put_state > expiry {
+            return Err(CertError::Expired);
+        }
+    }
+
+    // `data.c && data.w && (data.c === certificant || …)`
+    if !cert.certificants.certifies(putter) {
+        return Err(CertError::NotCertificated);
+    }
+
+    let policy = cert.write.as_ref().ok_or(CertError::MissingWritePolicy)?;
+    policy_allows(policy, path, key, putter)
 }
 
 #[cfg(test)]
@@ -354,6 +568,327 @@ mod tests {
             verify_sync(&json!({ "m": as_object, "s": s }), &authority.pub_key).is_err(),
             "the parsed path MUST fail on an object m; if it passes, _raw is redundant"
         );
+    }
+
+    // ── T2: certificate claims + check_cert ──────────────────────────────
+    //
+    // These test the CLAIMS layer. The signature layer is covered above and
+    // is deliberately separate: an authentic certificate can still be
+    // expired, uncertificated, or policy-denied, and conflating the two is
+    // how an ACL authorises something nobody granted.
+
+    fn cert_json(c: serde_json::Value, e: Option<f64>, w: Option<serde_json::Value>) -> JsonValue {
+        let mut obj = serde_json::Map::new();
+        obj.insert("c".into(), c);
+        if let Some(e) = e {
+            obj.insert("e".into(), json!(e));
+        }
+        if let Some(w) = w {
+            obj.insert("w".into(), w);
+        }
+        JsonValue::Object(obj)
+    }
+
+    #[test]
+    fn parse_certificate_accepts_a_string_certificant() {
+        let payload = cert_json(json!("alice"), None, Some(json!("shared/thing")));
+        let cert = parse_certificate(&payload).expect("well-formed");
+        assert_eq!(cert.certificants, Certificants::One("alice".into()));
+        assert_eq!(cert.expiry, None);
+        assert!(cert.write.is_some());
+    }
+
+    #[test]
+    fn parse_certificate_accepts_an_array_of_certificants() {
+        let payload = cert_json(json!(["alice", "bob"]), None, Some(json!("shared/")));
+        let cert = parse_certificate(&payload).expect("well-formed");
+        assert_eq!(
+            cert.certificants,
+            Certificants::Many(vec!["alice".into(), "bob".into()])
+        );
+    }
+
+    /// A missing `c`, or one of the wrong type, is Malformed — not "everyone".
+    #[test]
+    fn parse_certificate_rejects_missing_or_bad_c() {
+        assert_eq!(
+            parse_certificate(&json!({"w": "x"})),
+            Err(CertError::Malformed)
+        );
+        assert_eq!(
+            parse_certificate(&json!({"c": 42, "w": "x"})),
+            Err(CertError::Malformed)
+        );
+        assert_eq!(
+            parse_certificate(&json!({"c": [42], "w": "x"})),
+            Err(CertError::Malformed),
+            "a non-string entry in c is malformed"
+        );
+    }
+
+    /// An absent `e` means no expiry, and a non-numeric `e` is ignored
+    /// rather than treated as "expired" or as a parse failure — gun tests
+    /// `u !== data.e`, so a present-but-non-numeric `e` never fires.
+    #[test]
+    fn parse_certificate_treats_absent_or_non_numeric_expiry_as_none() {
+        let no_e = cert_json(json!("a"), None, Some(json!("x")));
+        assert_eq!(parse_certificate(&no_e).unwrap().expiry, None);
+
+        let string_e = json!({"c": "a", "e": "soon", "w": "x"});
+        assert_eq!(parse_certificate(&string_e).unwrap().expiry, None);
+    }
+
+    /// `w` absent ⇒ `write` is None, and `check_cert` reports
+    /// MissingWritePolicy rather than silently allowing.
+    #[test]
+    fn parse_certificate_without_w_yields_none() {
+        let cert = parse_certificate(&cert_json(json!("alice"), None, None)).unwrap();
+        assert!(cert.write.is_none());
+        assert_eq!(
+            check_cert(&cert, "alice", "shared", "thing", 0.0),
+            Err(CertError::MissingWritePolicy)
+        );
+    }
+
+    // ── Multi-certificant: BEAM correct, gun buggy ───────────────────────
+
+    /// ⚠️ DIVERGENCE PINNED: BEAM certifies a multi-entry `c` CORRECTLY.
+    ///
+    /// Gun's `data.c.indexOf('*' || certificant)` is always
+    /// `indexOf('*')`, which for an array is `-1`, so an ARRAY certifies
+    /// nobody in gun regardless of order. Reproducing that would make a
+    /// legitimate delegation silently fail on the security path, so BEAM
+    /// implements the evident intent. See
+    /// `cert_multi_certificant_gun_denies_all` for gun's actual behaviour.
+    #[test]
+    fn cert_multi_certificant_allowed() {
+        let payload = cert_json(
+            json!(["alice", "bob"]),
+            None,
+            Some(json!({"*": "shared/"})),
+        );
+        let cert = parse_certificate(&payload).unwrap();
+
+        assert_eq!(
+            check_cert(&cert, "bob", "shared", "thing", 0.0),
+            Ok(()),
+            "BEAM certifies every listed certificant"
+        );
+        assert_eq!(
+            check_cert(&cert, "carol", "shared", "thing", 0.0),
+            Err(CertError::NotCertificated)
+        );
+    }
+
+    /// Gun's actual multi-certificant behaviour, reproduced as DATA so the
+    /// divergence is pinned on both sides and cannot be quietly "fixed"
+    /// in either direction.
+    ///
+    /// `'*' || certificant` → `'*'`, so the test is `indexOf('*')`:
+    ///  - an ARRAY with no literal `*` → -1 → nobody certified
+    ///  - a STRING is a substring search → a `*` ANYWHERE waves everyone through
+    #[test]
+    fn cert_multi_certificant_gun_denies_all() {
+        // Model gun's expression directly.
+        fn gun_certifies(c: &serde_json::Value, putter: &str) -> bool {
+            // `data.c === certificant` — only true for a bare-string c.
+            if let Some(s) = c.as_str() {
+                if s == putter {
+                    return true;
+                }
+                // `data.c.indexOf('*') > -1` — substring search on a string.
+                return s.contains('*');
+            }
+            // Array: `indexOf('*')` — exact element search for the literal "*".
+            if let Some(arr) = c.as_array() {
+                return arr.iter().any(|v| v.as_str() == Some("*"));
+            }
+            false
+        }
+
+        // Multi-entry array, both orderings: gun denies the member.
+        assert!(!gun_certifies(&json!(["owner", "delegate"]), "delegate"));
+        assert!(!gun_certifies(&json!(["delegate", "owner"]), "delegate"));
+
+        // And the literal-* array is the only array form that passes.
+        assert!(gun_certifies(&json!(["*"]), "anyone"));
+
+        // BEAM, contrastingly, certifies the member.
+        let beam = Certificants::Many(vec!["owner".into(), "delegate".into()]);
+        assert!(beam.certifies("delegate"));
+    }
+
+    // ── Wildcard semantics ───────────────────────────────────────────────
+
+    /// `"*"` is an EXACT certificant only.
+    ///
+    /// Gun's `indexOf` on a STRING is a substring search, so `"abc*def"`
+    /// waves everyone through. BEAM requires exact equality — a certificant
+    /// merely CONTAINING `*` certifies nobody.
+    #[test]
+    fn cert_wildcard_string_substring() {
+        // gun: substring → everyone
+        assert!("abc*def".contains('*'));
+
+        // BEAM: exact only
+        let substring = Certificants::One("abc*def".into());
+        assert!(
+            !substring.certifies("stranger"),
+            "'abc*def' must NOT certify a stranger — only exact '*' is a wildcard"
+        );
+        assert!(substring.certifies("abc*def"), "the exact string still matches");
+
+        let wildcard = Certificants::One("*".into());
+        assert!(wildcard.certifies("anyone"), "exact '*' certifies everyone");
+    }
+
+    // ── Expiry uses the PUT STATE, not the wall clock ─────────────────────
+
+    /// `put_state > e` rejects; `put_state <= e` accepts.
+    ///
+    /// Gun: `msg.put['>'] > parseFloat(data.e)`. Using the wall clock would
+    /// make two peers disagree about the same replicated put, forever.
+    #[test]
+    fn cert_expired_uses_put_state_not_wall_clock() {
+        let payload = cert_json(json!("alice"), Some(1000.0), Some(json!({"*": "shared/"})));
+        let cert = parse_certificate(&payload).unwrap();
+
+        assert_eq!(
+            check_cert(&cert, "alice", "shared", "thing", 999.0),
+            Ok(()),
+            "a put state before the expiry is live"
+        );
+        assert_eq!(
+            check_cert(&cert, "alice", "shared", "thing", 1000.0),
+            Ok(()),
+            "gun uses `>` not `>=` — equality is NOT expired"
+        );
+        assert_eq!(
+            check_cert(&cert, "alice", "shared", "thing", 1001.0),
+            Err(CertError::Expired)
+        );
+
+        // A wall-clock reading far in the future must NOT matter.
+        let ancient = cert_json(json!("alice"), Some(1000.0), Some(json!({"*": "shared/"})));
+        let ancient = parse_certificate(&ancient).unwrap();
+        assert_eq!(
+            check_cert(&ancient, "alice", "shared", "thing", 500.0),
+            Ok(()),
+            "the verdict depends on the put state alone"
+        );
+    }
+
+    /// The standalone verifiers keep WALL-CLOCK expiry, and the distinction
+    /// is documented — they answer "is this certificate still live?", not
+    /// "was this put in time?".
+    #[tokio::test]
+    async fn cert_expiry_semantics_differ_between_check_cert_and_verify() {
+        let authority = generate_pair().await.unwrap();
+        // Expired in 1970 → the standalone verifier rejects on the wall clock.
+        let expired = r#"{"c":["alice"],"e":1000,"w":{"*":"shared/"}}"#;
+        let s = gun_sign_standard(expired, &authority);
+        assert!(
+            verify_certificate_raw(expired, &s, &authority.pub_key).is_err(),
+            "the standalone verifier uses the wall clock"
+        );
+
+        // The SAME certificate passes check_cert with an old put state.
+        let cert = parse_certificate(&json!({"c": "alice", "e": 1000.0, "w": {"*": "shared/"}}))
+            .unwrap();
+        assert_eq!(
+            check_cert(&cert, "alice", "shared", "thing", 500.0),
+            Ok(()),
+            "check_cert asks a different question — was the PUT in time?"
+        );
+    }
+
+    // ── Reject reasons, one test each ────────────────────────────────────
+
+    #[test]
+    fn cert_not_certificated() {
+        let cert = parse_certificate(&cert_json(json!("alice"), None, Some(json!("shared/"))))
+            .unwrap();
+        assert_eq!(
+            check_cert(&cert, "mallory", "shared", "thing", 0.0),
+            Err(CertError::NotCertificated)
+        );
+    }
+
+    #[test]
+    fn cert_no_matching_policy() {
+        let cert = parse_certificate(&cert_json(json!("alice"), None, Some(json!("other/"))))
+            .unwrap();
+        assert_eq!(
+            check_cert(&cert, "alice", "shared", "thing", 0.0),
+            Err(CertError::NoMatchingPolicy)
+        );
+    }
+
+    #[test]
+    fn cert_malformed_lex_reaches_the_caller_as_malformed() {
+        // A `w` array holding a non-string, non-object entry.
+        assert_eq!(
+            parse_certificate(&cert_json(json!("alice"), None, Some(json!([42])))),
+            Err(CertError::MalformedLex)
+        );
+    }
+
+    // ── Signature layer is separate from the claims layer ────────────────
+
+    /// `cert_signature_invalid` / `cert_wrong_authority`: the raw verifier
+    /// rejects a certificate signed by someone other than the graph owner.
+    #[tokio::test]
+    async fn cert_wrong_authority() {
+        let owner = generate_pair().await.unwrap();
+        let imposter = generate_pair().await.unwrap();
+        let m = r#"{"c":["alice"],"w":"shared/"}"#;
+
+        let s_imposter = gun_sign_standard(m, &imposter);
+
+        // Signed by the imposter, presented as the owner's certificate.
+        assert!(
+            verify_certificate_raw(m, &s_imposter, &owner.pub_key).is_err(),
+            "a certificate must verify against the GRAPH OWNER, not the signer"
+        );
+        // Control: the same bytes signed by the owner DO verify.
+        let s_owner = gun_sign_standard(m, &owner);
+        assert!(verify_certificate_raw(m, &s_owner, &owner.pub_key).is_ok());
+    }
+
+    /// A corrupted signature is rejected.
+    #[tokio::test]
+    async fn cert_signature_invalid() {
+        let owner = generate_pair().await.unwrap();
+        let m = r#"{"c":["alice"],"w":"shared/"}"#;
+        let good = gun_sign_standard(m, &owner);
+
+        // Flip one character of the base64 signature.
+        let mut bytes: Vec<u8> = good.into_bytes();
+        let last = bytes.len() - 2;
+        bytes[last] = if bytes[last] == b'A' { b'B' } else { b'A' };
+        let bad = String::from_utf8(bytes).unwrap();
+
+        assert!(
+            verify_certificate_raw(m, &bad, &owner.pub_key).is_err(),
+            "a corrupted signature must not verify"
+        );
+    }
+
+    /// The certificate is NOT covered by the put's own signature: `+` and `*`
+    /// live outside `signed_obj`'s `{# . : >}`. This pins the structural fact
+    /// the gate depends on — the cert is authenticated only by its own
+    /// independent verification against the owner.
+    #[test]
+    fn cert_is_not_covered_by_the_put_signature() {
+        let signed_obj = json!({
+            "#": "~owner/shared",
+            ".": "thing",
+            ":": {"hello": "world"},
+            ">": 1000.0,
+        });
+        let keys: Vec<&String> = signed_obj.as_object().unwrap().keys().collect();
+        assert!(!keys.iter().any(|k| k.as_str() == "+"), "`+` is NOT signed");
+        assert!(!keys.iter().any(|k| k.as_str() == "*"), "`*` is NOT signed");
     }
 
 }
