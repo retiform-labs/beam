@@ -145,6 +145,7 @@ pub fn is_certified(payload: &JsonValue, pubkey: &str) -> bool {
 mod tests {
     use super::*;
     use crate::sea::generate_pair;
+    use crate::sea::verify::verify_sync;
     use serde_json::json;
 
     #[tokio::test]
@@ -319,6 +320,39 @@ mod tests {
         assert!(
             verify_certificate_raw(alphabetical, &s, &authority.pub_key).is_err(),
             "an alphabetically re-serialised certificate must NOT verify"
+        );
+    }
+
+    /// Necessity 11d — the DIFFERENTIAL that makes 11a/11b/11c non-vacuous.
+    ///
+    /// 11a-11c prove `verify_certificate_raw` is CORRECT. They do not, on their
+    /// own, prove it is NECESSARY: `verify_certificate` takes an `m` that is a
+    /// JSON *string*, and on that shape `verify_sync` already hashes the
+    /// string's content verbatim, so it is byte-exact too. This test pins the
+    /// difference that actually earns `_raw` its place — an `m` that reached us
+    /// as an OBJECT on the wire, which the parsed path must re-serialise and
+    /// therefore reorders.
+    ///
+    /// A green here is the whole argument for the new entry point.
+    #[tokio::test]
+    async fn verify_certificate_raw_is_necessary_for_object_m() {
+        let authority = generate_pair().await.unwrap();
+        let s = gun_sign_standard(BLOCK_CERT_M, &authority);
+
+        // `_raw` takes the text as received and verifies exactly those bytes.
+        assert!(
+            verify_certificate_raw(BLOCK_CERT_M, &s, &authority.pub_key).is_ok(),
+            "the raw path must verify Gun's insertion order"
+        );
+
+        // The SAME certificate routed through the parsed path as an object:
+        // this is the shape a real Gun peer's `SEA` envelope produces, and
+        // `serde_json` reorders it, so the signature no longer covers the
+        // bytes being hashed.
+        let as_object: JsonValue = serde_json::from_str(BLOCK_CERT_M).unwrap();
+        assert!(
+            verify_sync(&json!({ "m": as_object, "s": s }), &authority.pub_key).is_err(),
+            "the parsed path MUST fail on an object m; if it passes, _raw is redundant"
         );
     }
 
