@@ -46,8 +46,8 @@
 //! `sea::verify`, or `sea::certify` did not silently break wire compatibility.
 
 use beam::sea::{
-    certify, generate_pair, is_pubkey_certified, sign, verify_certificate_raw, verify_sync_raw,
-    KeyPair,
+    certify, generate_pair, is_pubkey_certified, sign, verify_certificate, verify_certificate_raw,
+    verify_sync_raw, KeyPair,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -315,7 +315,7 @@ async fn direction_b_gun_signs_beam_verifies() {
 /// 2026-11-28: this doc used to claim gun transmits `{c,e,r,w,rb,wb}` (insertion
 /// order) while serde_json produces `{c,e,r,rb,w,wb}` (alphabetical) — MEASURED
 /// FALSE. `gun/sea/sha256.js` routes a non-string through `shim.stringify`,
-/// which `gun/lib/ison.js` overrides with a DEEP KEY-SORTING stringifier, so
+/// which `gun/lib/yson.js:200` overrides with a DEEP KEY-SORTING stringifier, so
 /// Gun also signs the alphabetical form. Both sides sort; the risk was never
 /// real. The block shape is still used because a richer body exercises more
 /// fields. The original (incorrect) rationale read: a shallow `{c,w}`
@@ -676,7 +676,7 @@ async fn direction_d_reordered_cert_m_rejected_by_beam() {
     // It does not. `gun/sea/certify.js` does build the object in insertion
     // order, but it then hands it to `SEA.sign`, which does
     // `S.parse(data)` -> `sha(json)` -> and `gun/sea/sha256.js` routes a
-    // non-string through `shim.stringify`, which `gun/lib/ison.js` overrides
+    // non-string through `shim.stringify`, which `gun/lib/yson.js:200` overrides
     // with a DEEP KEY-SORTING stringifier. So the bytes gun signs are ALREADY
     // alphabetical, and `serde_json`'s output is byte-identical to them.
     //
@@ -1161,5 +1161,379 @@ async fn direction_g_signed_space_verdicts_match_gun() {
         beam::message::claimed_pubkey("abc~def.ghi").as_deref(),
         Some("def.ghi"),
         "THE BYPASS IS BACK: a content-tilde soul must claim its post-~ key"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Direction H -- DOES THE LOSSY CERTIFICATE PATH MATCH WHAT GUN SIGNS?
+// ---------------------------------------------------------------------------
+//
+// `docs/gun-parity-divergences.md` §8.3 claimed that `verify_trust` rejects a
+// real gun certificate carrying two or more of `r`/`w`/`rb`/`wb`, because gun
+// writes the cert keys in insertion order `{c,e,r,w,rb,wb}` while `serde_json`
+// re-serialises them alphabetically `{c,e,r,rb,w,wb}`.
+//
+// That premise was taken on faith for four laps. It is FALSE, and this test is
+// the measurement that settles it. The chain, each link measured:
+//
+//   1. `gun/sea/certify.js` DOES build the payload in insertion order and
+//      `JSON.stringify`s it -- so the *string handed to `SEA.sign`* is
+//      insertion-ordered.
+//   2. `gun/sea/sign.js` then does `var json = await S.parse(data)`, i.e. it
+//      PARSES that string back into an object before hashing.
+//   3. `gun/sea/sha256.js` routes a non-string through `shim.stringify`.
+//   4. `gun/lib/yson.js:200` -- `Object.keys(data).sort()` -- overrides
+//      `JSON.stringifyAsync`, which is what `shim.stringify` delegates to (see
+//      `gun/sea/shim.js`, `api.stringify` -> `JSON.stringifyAsync`). That
+//      override is a DEEP key sort: measured on
+//      `{z:1, a:{y:2,b:3}, m:[{q:1,p:2}]}`, both insertion orders produce
+//      `{"a":{"b":3,"y":2},"m":[{"p":2,"q":1}],"z":1}`.
+//
+//   ⇒ Gun's signed bytes are ALPHABETICAL. `serde_json`'s are alphabetical.
+//     They agree BECAUSE BOTH SORT, not by luck.
+//
+// ⚠️ TWO CORRECTIONS TO EARLIER RECORDS, both found writing this test:
+//   - The deep-sorting override is `gun/lib/yson.js:200`, NOT `gun/lib/ison.js`.
+//     `lib/ison.js` contains zero occurrences of `.sort` (measured, both the
+//     v0.2020.1239 checkout and the v0.2020.1241 vendored tree). A comment in
+//     this very file cited `ison.js`; it was wrong for the same reason.
+//   - `lib/ison.js` is the IBM YSON fork that provides `JSON.parseAsync`
+//     plumbing; `lib/yson.js` is the one that sorts.
+//
+// The one place the two COULD still diverge is NUMBER FORMATTING, which has
+// nothing to do with key order. Measured on v0.2020.1241:
+//
+//   | value                | shim.stringify        | JSON.stringify (serde) |
+//   |----------------------|-----------------------|------------------------|
+//   | 4102444800000        | 4102444800000         | 4102444800000          |
+//   | 4102444800000.5      | 4102444800000.5       | 4102444800000.5        |
+//   | 9007199254740993     | 9007199254740992      | 9007199254740992       |
+//   | 1e21                 | 1e+21                 | 1e21                   |  ← DIFFERS
+//   | 1e-7                 | 1e-7                  | 1e-7                   |
+//
+// `1e21` is the only measured divergence in the whole matrix, and it is
+// unreachable for a certificate: `e` is a ms-epoch expiry, ~4.1e12 today, and
+// `serde_json` renders it as plain digits. An expiry at 1e21 ms is ~31 million
+// years, and gun's own `parseFloat` path would have to survive it first.
+//
+// This test asserts the verdict for BOTH certificate shapes the brief named:
+// `w` as a bare string, and `w` as a NESTED OBJECT (`{write:{'#':'shared'}}`),
+// because a nested object is the only shape where a top-level-only sort would
+// have left a divergence behind.
+
+/// Build a `SEA.certify` request for gun with an arbitrary input policy/opt.
+fn gun_certify_with(pub_key: &str, priv_key: &str, policy: Value, opt: Value) -> Value {
+    json!({
+        "op": "certify",
+        "pub": pub_key,
+        "priv": priv_key,
+        "certificants": ["*"],
+        "policy": policy,
+        "opt": opt,
+    })
+}
+
+/// The shared body of the Direction H assertions.
+///
+/// `want_keys` names the top-level cert keys the shape should carry, so a
+/// fixture that silently drops one (gun's `...spread` is conditional on
+/// truthiness) fails loudly instead of passing with a smaller cert.
+async fn assert_lossy_path_accepts_gun_cert(
+    label: &str,
+    policy: Value,
+    opt: Value,
+    want_keys: &[&str],
+) {
+    let pair = generate_pair().await.expect("BEAM pair");
+    let signed = run_probe(&gun_certify_with(&pair.pub_key, &pair.priv_key, policy, opt));
+
+    let m_value = signed.get("m").cloned().expect("probe m");
+    let m_text = signed["m_text"].as_str().expect("probe m_text");
+    let s = signed["s"].as_str().expect("probe s");
+
+    assert!(
+        m_value.is_object(),
+        "[{label}] gun returned a non-object `m` -- the whole premise of this \
+         test is that a certificate's `m` is an OBJECT on the wire; got {m_value}"
+    );
+
+    // ---- fixture power: the shape must actually be the full one -------------
+    let parsed: Value = serde_json::from_str(m_text).expect("cert m parses");
+    let obj = parsed.as_object().expect("cert m is an object");
+    for k in want_keys {
+        assert!(
+            obj.contains_key(*k),
+            "[{label}] fixture is INERT: gun emitted no `{k}` key, so the shape \
+             under test is not the shape claimed. m_text={m_text}"
+        );
+    }
+
+    // ---- control: the faithful verifier must accept these bytes -------------
+    assert!(
+        verify_certificate_raw(m_text, s, &pair.pub_key).is_ok(),
+        "[{label}] CONTROL FAILED: BEAM's raw verifier rejects a genuine gun \
+         certificate over its own transmitted bytes, so a lossy rejection below \
+         would prove nothing about the lossy path. m_text={m_text}"
+    );
+
+    // ---- the same key-order claim, stated as a measurable equality ----------
+    //
+    // If this ever fails, the deep-sort mechanism has changed and the parity
+    // argument in §8.3's correction must be re-derived before anything is
+    // trusted downstream.
+    assert_eq!(
+        m_text,
+        serde_json::to_string(&parsed).expect("re-serialize"),
+        "[{label}] gun's signed bytes are NO LONGER alphabetical -- re-derive \
+         the key-order parity argument before trusting the rest of this harness"
+    );
+
+    // ---- the actual question: does `verify_trust`'s verifier accept it? -----
+    //
+    // `verify_trust` (`src/sea/user.rs`) does exactly this: reads the stored
+    // cert TEXT, `serde_json::from_str`s it into a `Value`, and calls
+    // `verify_certificate` on that parsed value. Reconstructing the parsed
+    // envelope here is reconstructing the real call path, not an approximation.
+    let envelope: Value = serde_json::from_str(&format!(
+        "{{\"m\":{m_text},\"s\":{}}}",
+        json!(s)
+    ))
+    .expect("rebuild envelope");
+
+    match verify_certificate(&envelope, &pair.pub_key) {
+        Ok(payload) => {
+            assert_eq!(
+                payload["c"],
+                json!("*"),
+                "[{label}] lossy path verified the cert but lost the `c` claim"
+            );
+        }
+        Err(e) => panic!(
+            "[{label}] §8.3 IS LIVE: the LOSSY path rejected a genuine gun \
+             certificate.\nm_text={m_text}\ns={s}\npub={}\nerror={e:?}",
+            pair.pub_key
+        ),
+    }
+
+    // ---- falsifier clause: the verdict above is NOT vacuous ------------------
+    //
+    // A green `verify_certificate` proves nothing unless the function can
+    // actually fail. Verify it under an UNRELATED pubkey and require rejection.
+    //
+    // What this deliberately does NOT do: hand-reverse the key order and expect
+    // the lossy path to reject. It will not, and that is not a defect --
+    // `verify_sync` re-serialises through `BTreeMap`, so ANY parseable order
+    // becomes alphabetical again before hashing. The lossy path is byte-order
+    // INSENSITIVE by construction; only `verify_certificate_raw` can see a
+    // reordering, and `direction_d_reordered_cert_m_rejected_by_beam` pins that.
+    // Getting this wrong would build an inert fixture asserting a rejection the
+    // code can never perform.
+    let unrelated = generate_pair().await.expect("second BEAM pair");
+    assert!(
+        verify_certificate(&envelope, &unrelated.pub_key).is_err(),
+        "[{label}] FALSIFIER FAILED: the lossy path accepted a certificate under \
+         an UNRELATED pubkey, so its green verdict above proves nothing"
+    );
+}
+
+/// ⭐ THE ACCEPTANCE TEST for §8.3 — the lossy path against a real gun cert.
+///
+/// Two shapes, because they fail differently if the sort is top-level-only:
+///   1. `w` as a bare string, cert carrying `{c,e,r,w,rb,wb}` -- six keys, five
+///      of which sort into an order insertion order does not produce.
+///   2. `w` as a NESTED OBJECT `{write:{'#':'shared'}}` -- the only shape where
+///      a top-level-only sort would leave the nested key order un-normalised.
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_h_lossy_certificate_path_accepts_real_gun_certificates() {
+    // Shape 1: the FULL flat cert `{c,e,r,w,rb,wb}`.
+    assert_lossy_path_accepts_gun_cert(
+        "flat-full",
+        json!({"read": "shared/read", "write": "shared/write"}),
+        json!({
+            "expiry": FAR_FUTURE_MS,
+            "block": {"read": "blocked/read", "write": "blocked/write"},
+        }),
+        &["c", "e", "r", "w", "rb", "wb"],
+    )
+    .await;
+
+    // Shape 2: `w` is an OBJECT. `{write:{'#':'shared'}}` is gun's exact
+    // `certify.js` input for a path-scoped lex, and it is the shape where a
+    // shallow sort would still diverge.
+    assert_lossy_path_accepts_gun_cert(
+        "nested-w-object",
+        json!({"write": {"#": "shared"}}),
+        json!({"expiry": FAR_FUTURE_MS}),
+        &["c", "e", "w"],
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Direction I -- WHICH JSON.stringifyAsync WAS INSTALLED AT SIGN TIME?
+// ---------------------------------------------------------------------------
+//
+// ⚠️ THIS SECTION CORRECTS DIRECTION H, WHICH MEASURED ONLY ONE BRANCH.
+//
+// §8.3 of `docs/gun-parity-divergences.md` was rewritten on 2026-11-28 to say
+// its premise was false: that gun's signed cert bytes are always alphabetical,
+// so the lossy path is harmless. That rewrite was itself WRONG, because it
+// measured one gun configuration and generalised to "gun".
+//
+// The measured truth: gun has TWO `JSON.stringifyAsync` implementations and
+// which one exists at `SEA.sign` time decides the signed byte order.
+//
+//   * `gun/sea/shim.js` installs a plain fallback as `JSON.stringifyAsync ||=`.
+//     Plain `JSON.stringify` preserves INSERTION order.
+//   * `gun/lib/yson.js` OVERRIDES it with a deep key sort (`Object.keys(data)
+//     .sort()` at `lib/yson.js:199`). `gun/index.js` pulls yson in; the browser
+//     bundle `gun.js` does NOT (measured: `grep -c 'Object.keys(data).sort' gun.js`
+//     -> 0, and both `JSON.stringifyAsync` assignments in it are the plain `||`
+//     fallback).
+//
+// So a Node peer signs ALPHABETICAL bytes and a browser peer signs
+// INSERTION-ORDERED bytes, and both are genuine gun. Measured over the identical
+// `{c,e,r,w,rb,wb}` cert shape:
+//
+//   yson  (Node)    : {"c":"*","e":…,"r":"r1","rb":"b1","w":"w1","wb":"b2"}
+//   plain (browser) : {"c":"*","e":…,"r":"r1","w":"w1","rb":"b1","wb":"b2"}
+//   bytes_differ    : true
+//
+// ## Why this decides §8.3
+//
+// `verify_sync`'s object branch re-serialises `m` through `serde_json`, whose
+// `BTreeMap` is ALPHABETICAL. So `verify_certificate` (the lossy path
+// `verify_trust` calls) reproduces the yson byte order exactly and CANNOT
+// reproduce the browser byte order. `verify_certificate_raw` verifies the
+// received text literally and reproduces BOTH.
+//
+// ⇒ On a browser-origin certificate the lossy path is genuinely broken, and the
+// "fix" §8.3 proposed -- call `verify_sync_raw` -- is not a stylistic
+// preference, it is the difference between accepting and rejecting a real gun
+// peer.
+//
+// ⚠️ DIRECTION H DID NOT CATCH THIS because its probe helper `envelopeText`
+// hashes via `shim.stringify` (see `tests/wire-live/sea_parity_probe.mjs`),
+// which is the SORTED implementation. H's `m_text` was therefore always
+// alphabetical regardless of which gun configuration emitted it, so H could
+// only ever exercise the yson branch. The fixture below carries both byte
+// strings captured from real gun (`gen_cert_sign_order.mjs`), which is what
+// makes the distinction measurable at all.
+
+/// The two real-gun certificates captured by `gen_cert_sign_order.mjs`.
+struct CertSignOrderFixture {
+    yson_m: String,
+    yson_s: String,
+    plain_m: String,
+    plain_s: String,
+    pub_key: String,
+}
+
+fn load_cert_sign_order_fixture() -> CertSignOrderFixture {
+    let raw = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wire-live/fixtures/cert_sign_order.json"),
+    )
+    .expect("fixtures/cert_sign_order.json (run tests/wire-live/gen_cert_sign_order.mjs)");
+    let v: Value = serde_json::from_str(&raw).expect("cert_sign_order.json parses");
+    CertSignOrderFixture {
+        yson_m: v["yson"]["m_text"].as_str().expect("yson.m_text").to_string(),
+        yson_s: v["yson"]["s"].as_str().expect("yson.s").to_string(),
+        plain_m: v["plain"]["m_text"].as_str().expect("plain.m_text").to_string(),
+        plain_s: v["plain"]["s"].as_str().expect("plain.s").to_string(),
+        pub_key: v["pub"].as_str().expect("pub").to_string(),
+    }
+}
+
+/// Feeds one real-gun certificate text to BOTH of BEAM's verifiers and reports
+/// the pair of verdicts.
+fn cert_verdicts(m_text: &str, s_b64: &str, pub_key: &str) -> (bool, bool) {
+    // `verify_trust`'s path: parse into a Value, then verify the LOSSY way.
+    let parsed: Value = serde_json::from_str(m_text).expect("cert text parses");
+    let envelope = json!({ "m": parsed, "s": s_b64 });
+    let lossy = verify_certificate(&envelope, pub_key).is_ok();
+    // The faithful path: the bytes as received.
+    let raw = verify_certificate_raw(m_text, s_b64, pub_key).is_ok();
+    (lossy, raw)
+}
+
+/// Non-`#[ignore]`d on purpose: it consumes a COMMITTED fixture and needs no
+/// Node at test time, so it belongs in the ordinary gate.
+///
+/// ⚠️ FALSIFIER (predicted BEFORE running, per the brief): reverting the
+/// `verify_sync` object branch to verify `serde_json::to_string` is already the
+/// behaviour -- so instead the mutation is to make the object branch byte-literal
+/// (`verify_bytes(m_json)`). That must flip the yson case to match the plain
+/// case: predicted **1 RED** (`lossy_yson` becomes false) and the other three
+/// verdicts unchanged.
+#[test]
+fn direction_i_lossy_verifier_is_alphabetical_only_raw_is_faithful() {
+    let f = load_cert_sign_order_fixture();
+
+    // ---- fixture power: the two byte strings must GENUINELY differ ---------
+    //
+    // Without this the whole test is vacuous: if both were alphabetical there
+    // would be nothing for the two verifiers to disagree about.
+    assert_ne!(
+        f.yson_m, f.plain_m,
+        "fixture is INERT: both certs carry identical bytes, so no verifier can \
+         distinguish them. Re-run gen_cert_sign_order.mjs against a gun whose \
+         JSON.stringifyAsync differs between the two modes."
+    );
+    assert!(
+        f.yson_m.contains("\"rb\""),
+        "fixture is INERT: the yson cert lacks `rb`, so the shape is not the \
+         full {{c,e,r,w,rb,wb}} this test is about. m={}",
+        f.yson_m
+    );
+
+    let (yson_lossy, yson_raw) = cert_verdicts(&f.yson_m, &f.yson_s, &f.pub_key);
+    let (plain_lossy, plain_raw) = cert_verdicts(&f.plain_m, &f.plain_s, &f.pub_key);
+
+    // ---- the two verifiers' verdicts, stated as the measurement -----------
+    //
+    // RAW is faithful by construction: it must accept BOTH, because both are
+    // real gun certificates over the bytes they were signed with.
+    assert!(
+        yson_raw,
+        "raw verifier rejects a real gun (yson) certificate. m={}",
+        f.yson_m
+    );
+    assert!(
+        plain_raw,
+        "raw verifier rejects a real gun (plain/browser) certificate. m={}",
+        f.plain_m
+    );
+
+    // LOSSY re-serialises through serde_json's BTreeMap, i.e. ALPHABETICAL.
+    // The yson cert was signed alphabetically -> reproduced exactly -> accepted.
+    assert!(
+        yson_lossy,
+        "lossy verifier rejects the ALPHABETICAL (yson/Node) gun cert. This is \
+         the case §8.3's first rewrite claimed always passes; if this ever goes \
+         red the re-serialisation has changed. m={}",
+        f.yson_m
+    );
+    // The plain cert was signed in INSERTION order -> NOT reproducible by an
+    // alphabetical re-serialisation -> rejected.
+    assert!(
+        !plain_lossy,
+        "lossy verifier ACCEPTED an INSERTION-ORDERED (plain/browser) gun cert. \
+         That would mean serde_json is reproducing insertion order, which would \
+         itself be a finding worth investigating -- re-derive §8.3 before \
+         trusting anything downstream. m={}",
+        f.plain_m
+    );
+
+    // ---- the conclusion, as an assertion rather than prose ----------------
+    //
+    // This is the sentence §8.3 must now carry: the lossy path is NOT
+    // order-insensitive; it is alphabetical-only, and that is exactly the
+    // browser peer's byte order.
+    assert_eq!(
+        (yson_lossy, plain_lossy),
+        (true, false),
+        "the lossy path's behaviour changed: it is no longer alphabetical-only. \
+         §8.3 and the verify_trust call site must be re-derived."
     );
 }

@@ -8,7 +8,7 @@ use super::work::{encode_proof_legacy, work_bytes, work_bytes_legacy};
 use super::{
     KeyPair, SeaError, SessionState, SessionStorage, User, WorkOptions, certify, decrypt,
     decrypt_symmetric, encrypt, encrypt_symmetric, generate_pair, is_pubkey_certified, secret,
-    sign_value, verify_certificate, verify_sync, work,
+    sign_value, verify_certificate_raw, verify_sync, work,
 };
 use crate::{Node, Value as BeamValue};
 use rand::RngCore;
@@ -575,11 +575,49 @@ pub async fn verify_trust(
         _ => return Ok(false),
     };
 
-    let cert: JsonValue =
-        serde_json::from_str(&cert_text).map_err(|_| SeaError::VerificationFailed)?;
+    // ⚠️ VERIFY THE RECEIVED BYTES, NOT A RE-SERIALISATION.
+    //
+    // This used to parse the whole envelope into a `JsonValue` and call
+    // `verify_certificate` (the lossy path). That was WRONG for a real peer,
+    // and the reason is subtle enough to spell out:
+    //
+    // `verify_certificate`'s object branch re-serialises `m` through
+    // `serde_json`, whose `BTreeMap` is ALPHABETICAL. Gun has TWO
+    // `JSON.stringifyAsync` implementations and which one was installed at
+    // `SEA.sign` time decides the signed byte order:
+    //
+    //   * `gun/sea/shim.js` installs a plain `JSON.stringify` fallback
+    //     (`||=`) -> INSERTION order.
+    //   * `gun/lib/yson.js` overrides it with a deep key sort
+    //     (`Object.keys(data).sort()`, lib/yson.js:199) -> ALPHABETICAL.
+    //
+    // `gun/index.js` (Node) pulls yson in; the browser bundle `gun.js` does
+    // NOT. So a Node peer signs alphabetically and a BROWSER PEER SIGNS
+    // INSERTION-ORDERED -- and the lossy path can only ever reproduce the
+    // first. Measured: the same `{c,e,r,w,rb,wb}` cert signs as
+    // `{"c","e","r","rb","w","wb"}` under yson and
+    // `{"c","e","r","w","rb","wb"}` without it.
+    //
+    // `verify_certificate_raw` verifies the text as received and reproduces
+    // BOTH. That is why this is a faithfulness fix, not a preference:
+    // `direction_i_lossy_verifier_is_alphabetical_only_raw_is_faithful`
+    // pins the pair of verdicts, and `direction_h` could not see this because
+    // its probe helper hashes via `shim.stringify` (the sorted variant), so
+    // it only ever produced alphabetical bytes.
+    //
+    // Mirrors `src/message.rs`'s wire-ingest gate, which already does this via
+    // `CertEnv { m: &RawValue, s: &str }`. `raw_value` on the parse recovers
+    // the exact bytes without a second string round-trip.
+    #[derive(serde::Deserialize)]
+    struct TrustEnv<'a> {
+        m: &'a serde_json::value::RawValue,
+        s: &'a str,
+    }
 
-    let payload =
-        verify_certificate(&cert, authority_pubkey).map_err(|_| SeaError::VerificationFailed)?;
+    let env: TrustEnv = serde_json::from_str(&cert_text).map_err(|_| SeaError::VerificationFailed)?;
+
+    let payload = verify_certificate_raw(env.m.get(), env.s, authority_pubkey)
+        .map_err(|_| SeaError::VerificationFailed)?;
 
     Ok(is_pubkey_certified(&payload, writer_pubkey))
 }
