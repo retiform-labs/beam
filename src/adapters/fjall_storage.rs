@@ -760,6 +760,169 @@ mod tests {
         cleanup(&storage.path);
     }
 
+    // --- Equal-timestamp tie-break: the property the old code got wrong ---
+    //
+    // `test_fjall_lww_merge_prefers_newer_updated_at` above runs 100 -> 50 ->
+    // 200, so an EQUAL timestamp never occurs in it. That test proves the
+    // timestamp precedence and says nothing about the tie-break. The tests
+    // below are the ones that actually drive an equal `updated_at` through the
+    // real store.
+    //
+    // FEATURE-GATED, AND ON PURPOSE: `fjall` is not in the default feature
+    // set, so this module only compiles and runs under
+    //     cargo test -p beamdb --features fjall
+    // A plain `cargo test -p beamdb` does NOT execute anything here. This is
+    // the same blind spot that hid the persy tie-break bug (fixed in
+    // 56b603a): the CI test job ran default features only, so a wrong tie
+    // break in a feature-gated adapter was invisible for months.
+
+    /// Builds a one-node, one-child `Put`.
+    fn put_single(node: &str, key: &str, child: NodeData, tag: &str) -> Put {
+        let mut children = BTreeMap::default();
+        children.insert(key.to_string(), child);
+        let mut nodes = BTreeMap::default();
+        nodes.insert(node.to_string(), children);
+        Put::new(nodes, Some(tag.to_string()), Addr::noop())
+    }
+
+    /// Reads one child straight out of the keyspace, bypassing the actor.
+    fn lww_read(storage: &FjallStorage, node: &str, key: &str) -> Option<NodeData> {
+        let slice = storage
+            .nodes
+            .get(encode_key(node).as_slice())
+            .expect("get should not error")?;
+        let children: Children =
+            postcard::from_bytes(slice.as_ref()).expect("deserialize should work");
+        children.get(key).cloned()
+    }
+
+    /// Equal timestamps, incoming value lexicographically GREATER => the
+    /// incoming value wins. Under the pre-5d92ac7 rule (incoming-wins on the
+    /// tie) this also passes; the pair with the next test is what pins the
+    /// value-based semantics rather than arrival order.
+    #[test]
+    fn equal_timestamp_incoming_greater_replaces() {
+        let storage = create_test_storage("tie-greater");
+        storage
+            .apply_put(&put_single("n1", "x", make_node_data("a", 5.0), "p1"))
+            .unwrap();
+        storage
+            .apply_put(&put_single("n1", "x", make_node_data("b", 5.0), "p2"))
+            .unwrap();
+        assert_eq!(
+            lww_read(&storage, "n1", "x").map(|n| n.value),
+            Some(Value::Text("b".to_string())),
+            "lexicographically greater incoming value must win the tie"
+        );
+        cleanup(&storage.path);
+    }
+
+    /// Equal timestamps, incoming value SMALLER => the incumbent stands.
+    /// This is the direction that fails under an incoming-wins rule.
+    #[test]
+    fn equal_timestamp_incoming_smaller_keeps() {
+        let storage = create_test_storage("tie-smaller");
+        storage
+            .apply_put(&put_single("n1", "x", make_node_data("b", 5.0), "p1"))
+            .unwrap();
+        storage
+            .apply_put(&put_single("n1", "x", make_node_data("a", 5.0), "p2"))
+            .unwrap();
+        assert_eq!(
+            lww_read(&storage, "n1", "x").map(|n| n.value),
+            Some(Value::Text("b".to_string())),
+            "a lexicographically smaller incoming value must not dislodge the incumbent"
+        );
+        cleanup(&storage.path);
+    }
+
+    /// * THE CONVERGENCE FALSIFIER - the regression for the whole class.
+    ///
+    /// Same two equal-timestamp puts applied to two separate stores in both
+    /// arrival orders must leave IDENTICAL final state. This is the shape
+    /// that would have caught the persy bug: persy preferred the existing
+    /// value on `>=`, so order 1 kept "a" and order 2 kept "b" - divergence,
+    /// which is the one outcome a CRDT must never produce.
+    #[test]
+    fn equal_timestamp_ties_converge_across_arrival_orders() {
+        let fwd = create_test_storage("tie-conv-f");
+        fwd.apply_put(&put_single("n1", "x", make_node_data("a", 42.0), "p1"))
+            .unwrap();
+        fwd.apply_put(&put_single("n1", "x", make_node_data("b", 42.0), "p2"))
+            .unwrap();
+        let f = lww_read(&fwd, "n1", "x").map(|n| n.value);
+
+        let rev = create_test_storage("tie-conv-r");
+        rev.apply_put(&put_single("n1", "x", make_node_data("b", 42.0), "p1"))
+            .unwrap();
+        rev.apply_put(&put_single("n1", "x", make_node_data("a", 42.0), "p2"))
+            .unwrap();
+        let r = lww_read(&rev, "n1", "x").map(|n| n.value);
+
+        assert_eq!(f, r, "fjall must converge regardless of arrival order");
+        assert_eq!(f, Some(Value::Text("b".to_string())));
+
+        cleanup(&fwd.path);
+        cleanup(&rev.path);
+    }
+
+    /// ADVERSARIAL: a tombstone (`null`) at an EQUAL timestamp against a live
+    /// string, and the inverse.
+    ///
+    /// `null` encodes as bare `null` (first byte 0x6e) and a string as a
+    /// leading quote (0x22), so the tombstone sorts ABOVE the string and MUST
+    /// overwrite it. That is the delete-then-read shape the router documents
+    /// (`ham_equal_state_tombstone_proceeds`): an "incumbent always wins"
+    /// tie-break would make deletes impossible at equal state. The reverse
+    /// order must NOT resurrect the string, because it sorts below.
+    #[test]
+    fn equal_timestamp_tombstone_overwrites_live_string() {
+        let live_then_tomb = create_test_storage("tie-tomb-f");
+        live_then_tomb
+            .apply_put(&put_single("n1", "x", make_node_data("live", 7.0), "p1"))
+            .unwrap();
+        live_then_tomb
+            .apply_put(&put_single(
+                "n1",
+                "x",
+                NodeData {
+                    value: Value::Null,
+                    updated_at: 7.0,
+                },
+                "p2",
+            ))
+            .unwrap();
+        assert_eq!(
+            lww_read(&live_then_tomb, "n1", "x").map(|n| n.value),
+            Some(Value::Null),
+            "a tombstone at equal state must overwrite a live string"
+        );
+
+        let tomb_then_live = create_test_storage("tie-tomb-r");
+        tomb_then_live
+            .apply_put(&put_single(
+                "n1",
+                "x",
+                NodeData {
+                    value: Value::Null,
+                    updated_at: 7.0,
+                },
+                "p1",
+            ))
+            .unwrap();
+        tomb_then_live
+            .apply_put(&put_single("n1", "x", make_node_data("live", 7.0), "p2"))
+            .unwrap();
+        assert_eq!(
+            lww_read(&tomb_then_live, "n1", "x").map(|n| n.value),
+            Some(Value::Null),
+            "a string sorts below null, so it cannot dislodge a tombstone at equal state"
+        );
+
+        cleanup(&live_then_tomb.path);
+        cleanup(&tomb_then_live.path);
+    }
+
     #[test]
     fn test_fjall_get_missing_node_returns_empty() {
         let storage = create_test_storage("missing");
@@ -852,6 +1015,80 @@ mod tests {
                 _ => panic!("expected text value"),
             }
         }
+
+        cleanup(&storage.path);
+    }
+
+    /// `_`-prefixed control souls must never reach the keyspace.
+    ///
+    /// The `_ack` / `_err` / `_flushed` sentinels travel the Put pipeline as
+    /// NODE IDS. `from_put_obj` drops the `_` CHILD key (Gun's value-encoding
+    /// convention) but not a `_`-prefixed SOUL, so the adapter is the last
+    /// line of defence - proven reachable by
+    /// `lww::tests::underscore_prefixed_soul_survives_wire_parsing`.
+    /// Suggested by `crate::lww::is_control_node_id`; this adapter writes the
+    /// predicate inline (`!node_id.is_empty() && node_id.starts_with('_')`),
+    /// which is semantically identical, so the test is on the behaviour and
+    /// not on the helper name.
+    ///
+    /// Covers BOTH write paths: `apply_put` and `apply_batch_put`. The batch
+    /// path has its own copy of the guard, and a guard duplicated across two
+    /// functions is exactly the sort that drifts apart.
+    #[test]
+    fn underscore_control_nodes_are_not_persisted() {
+        let storage = create_test_storage("ctrl");
+
+        // Single-put path: a sentinel soul and an ordinary soul.
+        storage
+            .apply_put(&put_single("_ack", "x", make_node_data("v", 1.0), "p1"))
+            .unwrap();
+        storage
+            .apply_put(&put_single("real", "x", make_node_data("v", 1.0), "p2"))
+            .unwrap();
+
+        assert!(
+            storage
+                .nodes
+                .get(encode_key("_ack").as_slice())
+                .expect("get should not error")
+                .is_none(),
+            "the _ack sentinel must not be persisted as a graph node"
+        );
+        assert!(
+            storage
+                .nodes
+                .get(encode_key("real").as_slice())
+                .expect("get should not error")
+                .is_some(),
+            "ordinary user nodes must still be persisted"
+        );
+
+        // Batch path: same guard, separate code.
+        let batch = BatchPut::new(
+            vec![
+                put_single("_flushed", "x", make_node_data("v", 1.0), "b1"),
+                put_single("real_batch", "x", make_node_data("v", 1.0), "b2"),
+            ],
+            Addr::noop(),
+        );
+        storage.apply_batch_put(&batch).unwrap();
+
+        assert!(
+            storage
+                .nodes
+                .get(encode_key("_flushed").as_slice())
+                .expect("get should not error")
+                .is_none(),
+            "the _flushed sentinel must not be persisted via the batch path either"
+        );
+        assert!(
+            storage
+                .nodes
+                .get(encode_key("real_batch").as_slice())
+                .expect("get should not error")
+                .is_some(),
+            "ordinary nodes must still land via the batch path"
+        );
 
         cleanup(&storage.path);
     }
