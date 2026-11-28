@@ -3,16 +3,13 @@
 //! User authentication and session management
 //! Provides create/auth/leave/recall using BEAM's graph persistence
 
+use super::encrypt::{aes_gcm_decrypt, aes_gcm_encrypt, decode_field, derive_aes_key_legacy};
 use super::{
     KeyPair, SeaError, SessionState, SessionStorage, User, WorkOptions, certify, decrypt,
     decrypt_symmetric, encrypt, encrypt_symmetric, generate_pair, is_pubkey_certified, secret,
     sign_value, verify_certificate, verify_sync, work,
 };
 use crate::{Node, Value as BeamValue};
-use aes_gcm::{
-    Aes256Gcm, Nonce,
-    aead::{Aead, KeyInit},
-};
 use rand::RngCore;
 use serde_json::{Value as JsonValue, json};
 
@@ -50,7 +47,7 @@ impl User {
             "pub": pair.pub_key,
             "epub": pair.epub_key,
             "auth": encrypted_auth,
-            "salt": BASE64_URL_SAFE_NO_PAD.encode(salt_bytes),
+            "salt": BASE64_STANDARD.encode(salt_bytes),
         });
         let mut alias_node = db.get("~@").get(alias);
         let _ = alias_node
@@ -81,8 +78,7 @@ impl User {
         let encrypted_auth = alias_data.get("auth").ok_or(SeaError::AuthFailed)?;
 
         let salt_decoded = if let Some(salt_b64) = alias_data.get("salt").and_then(|v| v.as_str()) {
-            BASE64_URL_SAFE_NO_PAD
-                .decode(salt_b64)
+            decode_field(salt_b64, "alias salt")
                 .unwrap_or_else(|_| alias.as_bytes().to_vec())
         } else {
             alias.as_bytes().to_vec()
@@ -197,17 +193,15 @@ async fn encrypt_pass(data: &JsonValue, passphrase: &str) -> Result<JsonValue, S
 
         let aes_key = derive_key_sync(&passphrase, &salt)?;
 
-        let cipher = Aes256Gcm::new_from_slice(&aes_key)
-            .map_err(|e| SeaError::Encryption(format!("cipher: {}", e)))?;
+        let ciphertext = aes_gcm_encrypt(&aes_key, &nonce, msg.as_bytes())?;
 
-        let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce), msg.as_bytes())
-            .map_err(|e| SeaError::Encryption(format!("encrypt: {}", e)))?;
-
+        // Standard padded base64 on write, matching gun/sea/user.js:117 which
+        // stores the auth blob as `SEA{"ct":..,"iv":..,"s":..}` with the
+        // alphabet `Buffer.toString('base64')` produces.
         Ok(json!({
-            "ct": BASE64_URL_SAFE_NO_PAD.encode(&ciphertext),
-            "iv": BASE64_URL_SAFE_NO_PAD.encode(nonce),
-            "s": BASE64_URL_SAFE_NO_PAD.encode(salt),
+            "ct": BASE64_STANDARD.encode(&ciphertext),
+            "iv": BASE64_STANDARD.encode(nonce),
+            "s": BASE64_STANDARD.encode(salt),
         }))
     })
     .await
@@ -232,24 +226,21 @@ async fn decrypt_pass(encrypted: &JsonValue, passphrase: &str) -> Result<JsonVal
             .and_then(|v| v.as_str())
             .ok_or_else(|| SeaError::Decryption("missing s".to_string()))?;
 
-        let ciphertext = BASE64_URL_SAFE_NO_PAD
-            .decode(ct)
-            .map_err(|_| SeaError::Decryption("bad ct".to_string()))?;
-        let nonce = BASE64_URL_SAFE_NO_PAD
-            .decode(iv)
-            .map_err(|_| SeaError::Decryption("bad iv".to_string()))?;
-        let salt = BASE64_URL_SAFE_NO_PAD
-            .decode(s)
-            .map_err(|_| SeaError::Decryption("bad s".to_string()))?;
+        let ciphertext = decode_field(ct, "ct")?;
+        let nonce = decode_field(iv, "iv")?;
+        let salt = decode_field(s, "s")?;
 
-        let aes_key = derive_key_sync(&passphrase, &salt)?;
-
-        let cipher = Aes256Gcm::new_from_slice(&aes_key)
-            .map_err(|e| SeaError::Decryption(format!("cipher: {}", e)))?;
-
-        let plaintext = cipher
-            .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
-            .map_err(|_| SeaError::Decryption("bad passphrase or tampered".to_string()))?;
+        // Gun-correct KDF first, legacy lossy KDF as a fallback so auth blobs
+        // written before the Latin-1 correction still open. A wrong guess fails
+        // the AES-GCM tag, so the fallback cannot mis-decrypt.
+        let gun_key = derive_key_sync(&passphrase, &salt)?;
+        let plaintext = match aes_gcm_decrypt(&gun_key, &nonce, &ciphertext) {
+            Ok(pt) => pt,
+            Err(primary) => {
+                let legacy_key = derive_aes_key_legacy(&passphrase, &salt)?;
+                aes_gcm_decrypt(&legacy_key, &nonce, &ciphertext).map_err(|_| primary)?
+            }
+        };
 
         let text = String::from_utf8(plaintext)
             .map_err(|_| SeaError::Decryption("bad utf8".to_string()))?;

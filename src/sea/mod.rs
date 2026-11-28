@@ -6,6 +6,7 @@ pub mod certify;
 pub mod decrypt;
 pub mod lex;
 pub mod policy;
+pub(crate) mod b64;
 pub mod encrypt;
 pub mod pair;
 pub mod secret;

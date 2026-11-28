@@ -13,6 +13,22 @@
  *   verify           -> { ok, raw }
  *   certify          -> { pub, m, m_text, s }
  *   certifies        -> { certifies, c, c_is_array }  (gun's own `c` predicate)
+ *   encrypt          -> { ct, iv, s }   (SEA.encrypt; optional `key` = DH string)
+ *   decrypt          -> { ok, raw }     (SEA.decrypt over a supplied envelope)
+ *   secret           -> { secret }      (SEA.secret(other_epub, pair) -> DH b64url)
+ *
+ * ## The encrypt/decrypt ops and WHY they exist
+ *
+ * `SEA.encrypt` returns a `SEA{...}`-prefixed JSON string whose `ct`/`iv`/`s`
+ * are STANDARD PADDED base64 (`Buffer.toString('base64')` and `btoa`, see
+ * `sea/encrypt.js:23-26` and `sea/array.js:21-23`). BEAM used to emit
+ * URL-safe unpadded for the same three fields, which gun rejects with
+ * "Could not decrypt" — measured, not inferred. These ops are what lets the
+ * cross-impl test prove the alphabets now agree, in both directions, instead of
+ * asserting it in a comment.
+ *
+ * `encrypt` takes an optional `iv_len` so the caller can pin gun's own default
+ * (15) against BEAM's (12); both lengths are valid AES-GCM nonces.
  *
  * IMPORTANT -- SEA.certify's INPUT field names differ from its OUTPUT names.
  * The policy is read from `policy.read` / `policy.write` and emitted as `r`/`w`.
@@ -122,6 +138,46 @@ try {
         Object.assign({ raw: 1 }, req.opt || {}),
       );
       out = { pub: req.pub, m: env.m, m_text: await envelopeText(env.m), s: env.s };
+      break;
+    }
+    case 'secret': {
+      // SEA.secret(otherEpub, pair) -> the ECDH shared secret as a base64url
+      // string. This is what gun feeds to SEA.encrypt as the KEY when doing
+      // shared-secret (rather than self) encryption — see sea/share.js:75.
+      const pair = { pub: req.pub, priv: req.priv, epub: req.epub, epriv: req.epriv };
+      out = { secret: await SEA.secret(req.other_epub, pair) };
+      break;
+    }
+    case 'encrypt': {
+      // SEA.encrypt(payload, key, null, opt). `key` may be:
+      //   - absent     -> the emitter's own pair (self encryption, uses epriv)
+      //   - a string   -> used verbatim as the key (shared-secret encryption;
+      //                   caller passes SEA.secret(otherEpub, pair))
+      // This mirrors sea/encrypt.js:11 `var key = (pair||opt).epriv || pair`.
+      const data = payloadValue(req.payload);
+      const keyArg = req.key
+        ? req.key
+        : { pub: req.pub, priv: req.priv, epub: req.epub, epriv: req.epriv };
+      const raw = await SEA.encrypt(data, keyArg, null, Object.assign({ raw: 1 }, req.opt || {}));
+      // `raw:1` yields the object; re-serialise so the Rust side gets one shape.
+      const obj = typeof raw === 'string' ? JSON.parse(raw.replace(/^SEA/, '')) : raw;
+      out = { ct: obj.ct, iv: obj.iv, s: obj.s };
+      break;
+    }
+    case 'decrypt': {
+      // SEA.decrypt(envelope, key) -> plaintext | undefined. As with `encrypt`,
+      // `key` may be absent (self, uses epriv) or a base64url DH string.
+      const keyArg = req.key
+        ? req.key
+        : { pub: req.pub, priv: req.priv, epub: req.epub, epriv: req.epriv };
+      const envelope = req.envelope;
+      // Accept either the bare {ct,iv,s} object or the SEA-string form.
+      const asGun = typeof envelope === 'string'
+        ? envelope
+        : (envelope && envelope.ct ? 'SEA' + JSON.stringify(envelope) : envelope);
+      let r;
+      try { r = await SEA.decrypt(asGun, keyArg); } catch (e) { r = undefined; }
+      out = { ok: r !== undefined && r !== null, raw: r === undefined ? null : r };
       break;
     }
     case 'certifies': {

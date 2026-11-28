@@ -676,3 +676,292 @@ async fn direction_d_reordered_cert_m_rejected_by_beam() {
          verifier is not verifying the received bytes"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Direction F -- ENCRYPTION interop, both directions
+// ---------------------------------------------------------------------------
+//
+// Before this arc, BEAM's `sea::encrypt` emitted URL-safe unpadded base64 for
+// `ct`, `iv` and `s` while `gun/sea/encrypt.js` emits standard padded. The two
+// alphabets disagree on `+`/`/` versus `-`/`_` and on padding, so a BEAM
+// ciphertext routinely failed gun's decoder and vice versa. A round-trip inside
+// BEAM could never catch this, because both halves share the same alphabet —
+// which is exactly why the defect survived.
+//
+// These tests are the ones that would have failed. They must never be weakened:
+// the assertion IS the interop, not a proxy for it.
+//
+// ⚠️ A SECOND defect was found while writing these, and it is NOT an alphabet
+// issue: BEAM's KDF did `String::from_utf8_lossy(salt)` where gun does Latin-1
+// (`SeaArray.toString('utf8')` = `String.fromCharCode`). A random 9-byte salt
+// contains at least one byte >= 0x80 about 511 times out of 512, so those two
+// derivations disagree for essentially every envelope and produce different AES
+// keys. Measured: a real gun ciphertext decrypts under the Latin-1 key and
+// fails under the lossy key. Both directions below exercise it, because a
+// random salt makes it fire almost always.
+
+/// Fetch a full gun pair including the ENCRYPTION half.
+///
+/// [`gun_pair`] returns only `pub`/`priv` because the signature tests do not
+/// need encryption keys. Encryption does, and `epriv` is what the KDF consumes.
+fn gun_full_pair() -> (String, String, String, String) {
+    let r = run_probe(&json!({"op": "pair"}));
+    (
+        r["pub"].as_str().expect("pair.pub").to_string(),
+        r["priv"].as_str().expect("pair.priv").to_string(),
+        r["epub"].as_str().expect("pair.epub").to_string(),
+        r["epriv"].as_str().expect("pair.epriv").to_string(),
+    )
+}
+
+/// ⭐ Direction F1 — BEAM encrypts, REAL gun.js decrypts.
+///
+/// This is the assertion the defect fails: before the fix, gun returned
+/// `undefined` ("Could not decrypt") for every BEAM envelope.
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_f1_beam_encrypts_gun_decrypts() {
+    use beam::sea::encrypt;
+
+    let (pub_key, priv_key, epub, epriv) = gun_full_pair();
+    let pair = KeyPair {
+        pub_key,
+        priv_key,
+        epub_key: Some(epub.clone()),
+        epriv_key: Some(epriv.clone()),
+    };
+
+    let payload = json!({"interop": "encryption", "n": 1234, "nested": {"a": [1, 2]}});
+    let envelope = encrypt(&payload, &pair, None).await.expect("BEAM encrypt");
+
+    // Pin the alphabet claim on the Rust side first, so a future regression is
+    // a named failure here rather than a mysterious gun-side `undefined`.
+    for field in ["ct", "iv", "s"] {
+        let v = envelope[field].as_str().expect("field is a string");
+        assert!(
+            !v.contains('-') && !v.contains('_'),
+            "BEAM emitted a URL-safe character in {field} = {v:?} -- \
+             gun's base64 decoder cannot read this"
+        );
+    }
+
+    let out = run_probe(&json!({
+        "op": "decrypt",
+        "pub": pair.pub_key,
+        "priv": pair.priv_key,
+        "epub": pair.epub_key,
+        "epriv": pair.epriv_key,
+        "envelope": envelope,
+    }));
+
+    assert_eq!(
+        out["ok"],
+        json!(true),
+        "gun.js COULD NOT DECRYPT a BEAM envelope -- Direction F1 is broken. probe: {out}"
+    );
+    assert_eq!(
+        out["raw"], payload,
+        "gun decrypted but returned different data than BEAM encrypted"
+    );
+}
+
+/// ⭐ Direction F2 — REAL gun.js encrypts, BEAM decrypts.
+///
+/// Uses gun's default 15-byte IV, which BEAM previously would have panicked on
+/// (`Nonce::from_slice` on a `U12` array). Exercises both the alphabet and the
+/// nonce-length dispatch.
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_f2_gun_encrypts_beam_decrypts() {
+    use beam::sea::decrypt;
+
+    let (pub_key, priv_key, epub, epriv) = gun_full_pair();
+    let pair = KeyPair {
+        pub_key: pub_key.clone(),
+        priv_key,
+        epub_key: Some(epub.clone()),
+        epriv_key: Some(epriv.clone()),
+    };
+
+    let payload = json!({"interop": "encryption", "from": "gun", "n": 1234});
+    let envelope = run_probe(&json!({
+        "op": "encrypt",
+        "pub": pub_key,
+        "priv": pair.priv_key,
+        "epub": epub,
+        "epriv": epriv,
+        "payload": {"kind": "object", "value": payload},
+    }));
+
+    // Pin gun's actual wire shape so a gun upgrade is a named failure.
+    let iv = envelope["iv"].as_str().expect("gun iv");
+    let iv_bytes = {
+        use base64::prelude::*;
+        BASE64_STANDARD
+            .decode(iv)
+            .or_else(|_| BASE64_URL_SAFE_NO_PAD.decode(iv))
+            .expect("gun iv is base64")
+    };
+    assert_eq!(
+        iv_bytes.len(),
+        15,
+        "gun no longer uses a 15-byte iv -- re-derive the nonce-length argument \
+         before trusting the rest of this harness. iv={iv}"
+    );
+
+    let decrypted = decrypt(&envelope, &pair, None)
+        .await
+        .unwrap_or_else(|e| panic!("BEAM COULD NOT DECRYPT a gun envelope -- Direction F2 is broken: {e:?}\nenvelope={envelope}"));
+    assert_eq!(decrypted, payload, "BEAM decrypted but returned different data");
+}
+
+/// Direction F3 — the shared-secret (ECDH) path interops, which is a DIFFERENT
+/// branch from self-encryption.
+///
+/// Gun's protocol here is worth stating precisely, because the obvious guess is
+/// wrong: `SEA.encrypt(data, pair)` uses `pair.epriv` (`sea/encrypt.js:11`
+/// `var key = (pair||opt).epriv || pair`), so passing a *pair* can only ever
+/// mean self-encryption. To encrypt to someone else, gun computes
+/// `SEA.secret(theirEpub, pair)` — the ECDH x-coordinate as a base64url string —
+/// and passes that **string** as the key (`sea/share.js:75`).
+///
+/// BEAM models the same thing as `encrypt(data, pair, Some(their_epub))`, which
+/// derives the ECDH secret internally. So the interop assertion is:
+/// gun's `SEA.secret()` string must equal BEAM's ECDH secret, and the two
+/// ciphertexts must open on the other side.
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_f3_shared_secret_interops_both_ways() {
+    use beam::sea::{decrypt, encrypt};
+
+    // Alice is gun's keypair; Bob is BEAM's.
+    let (a_pub, a_priv, a_epub, a_epriv) = gun_full_pair();
+    let bob = generate_pair().await.expect("BEAM pair");
+
+    // Step 1: BEAM's ECDH secret to Alice, via gun's own SEA.secret computed the
+    // other way. If these two strings differ, NOTHING below can interop and the
+    // failure belongs here rather than in a ciphertext mismatch.
+    let gun_dh = run_probe(&json!({
+        "op": "secret",
+        "pub": a_pub, "priv": a_priv, "epub": a_epub, "epriv": a_epriv,
+        "other_epub": bob.epub_key,
+    }));
+    let gun_dh = gun_dh["secret"].as_str().expect("gun secret").to_string();
+    let beam_dh = beam::sea::secret(&a_epub, &bob).await.expect("BEAM secret");
+    assert_eq!(
+        gun_dh, beam_dh,
+        "BEAM's ECDH secret differs from gun's SEA.secret -- the shared-secret \
+         path cannot interop regardless of the base64 alphabet"
+    );
+
+    let payload = json!({"shared": true, "n": 99});
+
+    // Step 2: gun encrypts to Bob using the DH string as key; BEAM opens it with
+    // `their_epub = Some(alice_epub)`.
+    let gun_env = run_probe(&json!({
+        "op": "encrypt",
+        "pub": a_pub, "priv": a_priv, "epub": a_epub, "epriv": a_epriv,
+        "key": gun_dh,
+        "payload": {"kind": "object", "value": payload},
+    }));
+    let opened = decrypt(&gun_env, &bob, Some(&a_epub))
+        .await
+        .unwrap_or_else(|e| panic!("BEAM could not open a gun shared-secret envelope: {e:?}\nenv={gun_env}"));
+    assert_eq!(opened, payload);
+
+    // Step 3: BEAM encrypts to Alice; gun opens it with the same DH string.
+    let beam_env = encrypt(&payload, &bob, Some(&a_epub))
+        .await
+        .expect("BEAM shared encrypt");
+    let out = run_probe(&json!({
+        "op": "decrypt", "key": gun_dh, "envelope": beam_env,
+    }));
+    assert_eq!(
+        out["ok"],
+        json!(true),
+        "gun could not open a BEAM shared-secret envelope. probe: {out}"
+    );
+    assert_eq!(out["raw"], payload);
+}
+
+/// Direction F4 — REGRESSION: a BEAM envelope in the OLD url-safe alphabet is
+/// still accepted by BEAM's own decoder.
+///
+/// This is the "no data loss" half of the asymmetry. The fixture is built at
+/// runtime from a fresh pair (re-encoding the same bytes into the old alphabet),
+/// so it cannot rot the way a hard-coded blob can — and the unit-level
+/// regression in `sea::decrypt` pins a literal one as well.
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_f4_old_url_safe_envelope_still_decrypts() {
+    use base64::prelude::*;
+    use beam::sea::{decrypt, encrypt};
+
+    let pair = generate_pair().await.expect("BEAM pair");
+    let payload = json!({"legacy": "url-safe"});
+    let env = encrypt(&payload, &pair, None).await.expect("encrypt");
+
+    // Re-encode every field into the alphabet BEAM used to emit.
+    let mut legacy = env.clone();
+    for field in ["ct", "iv", "s"] {
+        let raw = BASE64_STANDARD
+            .decode(env[field].as_str().unwrap())
+            .expect("decode standard");
+        legacy[field] = json!(BASE64_URL_SAFE_NO_PAD.encode(&raw));
+    }
+    assert_ne!(legacy["ct"], env["ct"], "fixture is INERT: re-encoding changed nothing");
+
+    let decrypted = decrypt(&legacy, &pair, None)
+        .await
+        .expect("a url-safe envelope must still decrypt");
+    assert_eq!(decrypted, payload);
+}
+
+/// Direction F5 — ADVERSARIAL: gun rejects a tampered BEAM envelope, and BEAM
+/// rejects the same tampering. Both sides must agree that the tag is the
+/// boundary, not the alphabet.
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_f5_tampered_envelope_rejected_by_both() {
+    use beam::sea::{decrypt, encrypt};
+
+    let (pub_key, priv_key, epub, epriv) = gun_full_pair();
+    let pair = KeyPair {
+        pub_key: pub_key.clone(),
+        priv_key: priv_key.clone(),
+        epub_key: Some(epub.clone()),
+        epriv_key: Some(epriv.clone()),
+    };
+
+    use base64::prelude::*;
+    let payload = json!({"tamper": "check"});
+    let env = encrypt(&payload, &pair, None).await.expect("encrypt");
+
+    // Control: the untampered envelope decrypts on BOTH sides.
+    assert!(
+        decrypt(&env, &pair, None).await.is_ok(),
+        "control failed: BEAM rejects its own envelope"
+    );
+    let control = run_probe(&json!({
+        "op": "decrypt", "pub": pub_key, "priv": priv_key,
+        "epub": epub, "epriv": epriv, "envelope": env,
+    }));
+    assert_eq!(control["ok"], json!(true), "control failed: gun rejects a genuine BEAM envelope");
+
+    // Flip one byte of the ciphertext body (not the tag).
+    let raw = BASE64_STANDARD.decode(env["ct"].as_str().unwrap()).unwrap();
+    let mut bad = raw.clone();
+    bad[0] ^= 0xFF;
+    let mut tampered = env.clone();
+    tampered["ct"] = json!(BASE64_STANDARD.encode(&bad));
+
+    assert!(
+        decrypt(&tampered, &pair, None).await.is_err(),
+        "BEAM ACCEPTED a tampered ciphertext -- the AEAD is not checking"
+    );
+    let node = run_probe(&json!({
+        "op": "decrypt", "pub": pub_key, "priv": priv_key,
+        "epub": epub, "epriv": epriv, "envelope": tampered,
+    }));
+    assert_eq!(node["ok"], json!(false), "gun.js ACCEPTED a tampered ciphertext");
+}
