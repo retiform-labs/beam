@@ -63,6 +63,47 @@ jobs:
           --test migration_e2e --test cross_backend_mesh_e2e
           --features persy,fjall -- --test-threads=1
 
+  wasm:
+    name: WASM Build + Tests
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # WHY THIS JOB EXISTS — measured 2026-11-28.
+      #
+      # A compile-time `Send` assertion on three SEA futures was correct on
+      # native and broke `cargo build --target wasm32-unknown-unknown --tests`
+      # outright. Every native job stayed green, because `Send` is a
+      # native-only property: wasm32 is single-threaded, `spawn_local` wants
+      # `!Send`, and `tokio_with_wasm::time::Timeout` is not `Send`. The defect
+      # shipped and stayed invisible until someone ran the wasm build by hand.
+      #
+      # The build step below is the one that would have caught it. It is a
+      # BUILD (not just a check) because the failure was in a `--tests`
+      # target, and it passes `--no-default-features` because the wasm build
+      # does not support the native storage backends.
+      - name: Build wasm (all targets incl. tests)
+        run: cargo build --target wasm32-unknown-unknown --tests --no-default-features
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      # wasm-bindgen-test runs the #[wasm_bindgen_test] suite. A plain
+      # `#[test]` COMPILES for wasm32 and never executes ("no tests to run"),
+      # which is why every wasm test in this crate uses the attribute.
+      - name: WASM unit tests
+        run: wasm-pack test --node --no-default-features
+
+      - name: Control-node guard census
+        run: cargo test --test wasm_control_key_guard_census
+
   security:
     name: Security Audit
     needs: check
