@@ -1135,10 +1135,39 @@ impl Message {
             }
 
             // OLD FORMAT: {: signed_data, ~: signature}
-            // If the value doesn't have old-format fields, skip it —
-            // it's not a signed envelope, just relay data.
+            //
+            // ⚠️ THIS WAS A `continue`, AND IT WAS THE THIRD HALF OF THE SAME
+            // AUTHENTICATION BYPASS. "It's not a signed envelope, just relay
+            // data" is true in PUBLIC space and false here: everything in this
+            // loop is a signed-space child that `>` claims was written.
+            //
+            // The shape it let through is narrow and survives every guard
+            // above it: a child value that IS a string (so `as_str` passes),
+            // DOES parse as JSON (so `from_str` passes), IS an object (so
+            // `as_object` passes), but carries neither `{m,s}` nor `{: ,~}`.
+            // Terse example, verified ACCEPTED before this fix:
+            //
+            //   {"put":{"~<owner>":{"_":{"#":"~<owner>",">":{"k":1000}},
+            //                       "k":"{\"pwned\":true}"}}}
+            //
+            // Gun rejects it: `SEA.pack` finds no `~` in the parsed metadata
+            // and hands the raw put to `SEA.verify`, which hashes `json.m`
+            // (undefined) and throws, surfacing as `no("Unverified data.")` at
+            // `sea/index.js:176`. ⚠️ DERIVED BY READING two layers of v0.2020.
+            // 1239 — Gun was NOT executed for this shape. The BEAM side WAS
+            // measured.
+            //
+            // Found by a recon shard that read the guards around this branch
+            // and noticed the enumerated fail-closed list (plain string, link,
+            // number, key!="pub", unparseable, not-an-object) omitted the
+            // string-encoded-object shape. That is the durable lesson: a
+            // fail-closed block lists what was MEASURED, and a class is never
+            // exhausted by an enumeration of its members.
             if !signature_obj.contains_key(":") && !signature_obj.contains_key("~") {
-                continue;
+                return Err(
+                    "signed-space value parsed as an object with no envelope fields \
+                     (neither {m,s} nor {: ,~})",
+                );
             }
 
             let signed_data = signature_obj
@@ -2134,20 +2163,47 @@ mod tests {
         );
     }
 
-    /// Gun's side of that divergence, pinned as data.
+    /// Gun's side of that divergence, pinned by reading Gun's OWN SOURCE.
+    ///
+    /// ⚠️ THE FIRST VERSION OF THIS TEST WAS INERT AND IT LIED IN ITS OWN
+    /// COMMENT. It built `json!({})`, asserted that an empty JSON object has
+    /// no `"+"` key, and then two doc comments elsewhere in this file claimed
+    /// Gun's behaviour `"is pinned by cert_missing_plus_gun_accepts"`. It never
+    /// read Gun, never executed Gun, and could not fail — a tautology wearing
+    /// a parity test's name (`falsifier_reality_check` §③ "true by
+    /// construction is not an acceptance condition").
+    ///
+    /// Found by the recon shard that checked what the test actually asserts
+    /// rather than trusting the comment that cited it. The lesson is about
+    /// CITATION, not about Gun: a test name in a doc comment is a claim, and
+    /// `grep` for the name does not verify the claim the name is supposed to
+    /// carry.
+    ///
+    /// This version reads the vendored checkout and asserts on the real
+    /// guard, skipping (not silently passing) if the file is absent.
     #[test]
     fn cert_missing_plus_gun_accepts() {
-        // sea/index.js:180 — the certificate branch requires ALL THREE of
-        // `+`, `+['m']`, `+['s']` and `*`. With `+` absent the `else` at :186
-        // forwards the message with no certificate checks at all.
-        let raw_plus_present = json!({});   // no "+"
-        let star_present = json!("somepub");
+        let gun_sea = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/wire-live/node_modules/gun/sea/index.js");
+        let Ok(src) = std::fs::read_to_string(&gun_sea) else {
+            eprintln!("SKIP: {} not present", gun_sea.display());
+            return;
+        };
 
-        let gun_enters_cert_branch = raw_plus_present.get("+").is_some()
-            && star_present.is_string();
+        // The certificate branch's entry condition. Gun requires `+`, `+['m']`,
+        // `+['s']` AND `*` together before it will check a certificate.
         assert!(
-            !gun_enters_cert_branch,
-            "gun's guard needs '+' too, so with '+' absent it skips the ACL"
+            src.contains("raw['+'] && raw['+']['m'] && raw['+']['s'] && raw['*']"),
+            "gun's certificate guard changed — re-read sea/index.js and update \
+             this test rather than deleting it"
+        );
+
+        // The fall-through that forwards an un-certified put, and the ONLY
+        // reason BEAM's rejection of '*' without '+' is stricter than Gun.
+        assert!(
+            src.contains("msg.put['='] = data"),
+            "gun's no-certificate fall-through is gone — the D16 divergence \
+             may no longer exist and BEAM's stricter rule would need re-arguing"
         );
     }
 
@@ -2728,6 +2784,62 @@ mod tests {
                  (allow_public_space={aps})"
             );
         }
+    }
+
+    /// 🔴 A string whose content parses to an object, carrying NO envelope
+    /// fields, must be rejected in signed space.
+    ///
+    /// This shape passes every guard above it — `as_str` succeeds, `from_str`
+    /// succeeds, `as_object` succeeds — and the old-format branch's `continue`
+    /// then accepted it. MEASURED as an `Ok` before the fix; the literal
+    /// fixture below is the exact one used to prove it.
+    ///
+    /// The value is attacker-controlled: the inner object is entirely the
+    /// sender's choice, and it lands in a signed graph with no signature, no
+    /// certificate, and no `>` entry beyond the one the sender supplied.
+    #[test]
+    fn string_encoded_object_in_signed_space_is_rejected() {
+        let msg = r##"{"put": {"~abc.def": {"_": {"#": "~abc.def", ">": {"k": 1700000000000}}, "k": "{\"foo\":\"bar\"}"}}, "#": "objbypass01"}"##;
+        assert!(
+            Message::try_from(msg, Addr::noop(), false).is_err(),
+            "a string that parses to an object with no envelope fields must \
+             not be accepted into signed space"
+        );
+    }
+
+    /// The same shape with an arbitrary attacker-chosen payload, to prove the
+    /// rejection is on the SHAPE and not on any particular content.
+    #[test]
+    fn attacker_controlled_string_object_is_rejected() {
+        let msg = r##"{"put": {"~abc.def": {"_": {"#": "~abc.def", ">": {"evil": 1700000000000}}, "evil": "{\"pwned\":true,\"admin\":true}"}}, "#": "objbypass02"}"##;
+        assert!(
+            Message::try_from(msg, Addr::noop(), false).is_err(),
+            "attacker-controlled string content must not enter a signed graph \
+             just because it parses as a JSON object"
+        );
+    }
+
+    /// ⚠️ THE POSITIVE CONTROL, and it is the half that makes the two tests
+    /// above mean anything. Without it, a `return Err` that rejected EVERY
+    /// string value would pass both of them — the fix would be a
+    /// reject-everything patch wearing an authentication fix's name.
+    ///
+    /// A genuinely signed value still verifies. `sign_value` produces the
+    /// NEW-format `{m,s}` envelope; the point here is only that a real
+    /// envelope is still accepted after the old-format branch learned to
+    /// reject non-envelopes.
+    #[tokio::test]
+    async fn genuine_signed_envelope_is_still_accepted() {
+        let pair = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}", pair.pub_key);
+        // Reuse the proven old-format builder: `{":", "~"}` envelope, no cert,
+        // no putter claim. If this frame were rejected the fix would be a
+        // blanket refusal rather than an authentication fix.
+        let msg = cert_put(&pair, &soul, "k", json!("hello"), 1000.0, None, None).await;
+        assert!(
+            Message::try_from(&msg, Addr::noop(), false).is_ok(),
+            "the fix must not reject a genuine signed envelope"
+        );
     }
 
     /// A child that has NO entry in `>` must be rejected even when `>` itself
