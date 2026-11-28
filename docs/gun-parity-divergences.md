@@ -352,11 +352,11 @@ if expiry < now {
 
 **Why they differ, and why that is deliberate rather than sloppy.** `check_expiry` is shared by both entry points so they **cannot drift** — that was a deliberate extraction. But it uses the wall clock because both entry points pre-date the Gun comparison and are load-bearing for certificates already written to disk. Adopting `put_state` inside `check_expiry` would silently change the meaning of every stored certificate's validity.
 
-**⇒ The ruled design is a third function.** `check_cert(cert, putter, owner, path, key, put_state)` will take `put_state: f64` and compare `put_state > e` — Gun's semantics — leaving `check_expiry` untouched for backward compatibility. **Two semantics, both live, and a caller must know which one it is getting:**
+**⇒ The ruled design is a third function.** `check_cert(cert, putter, path, key, put_state)` takes `put_state: f64` and compares `put_state > e` — Gun's semantics — leaving `check_expiry` untouched for backward compatibility. **Two semantics, both live, and a caller must know which one it is getting:**
 
 | you want | call |
 |---|---|
-| Gun-compatible, CRDT-deterministic verdict on a received put | `check_cert` (**not yet built**) |
+| Gun-compatible, CRDT-deterministic verdict on a received put | `check_cert` (`src/sea/certify.rs:335`) |
 | backward-compatible verdict on a certificate this crate produced or already stored | `verify_certificate` / `verify_certificate_raw` |
 
 **✅ `check_cert` NOW EXISTS** — `src/sea/certify.rs:335`, signature `check_cert(cert, putter, path, key, put_state)`, and it compares `put_state > expiry` (Gun's semantics, not the wall clock). **The ruled design landed in `61231a2`.**
