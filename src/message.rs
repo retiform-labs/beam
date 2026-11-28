@@ -2800,6 +2800,70 @@ mod tests {
         }
     }
 
+    /// # ADVERSARIAL — fifteen shapes, each an attempt to reach the signed
+    /// graph without a verified envelope.
+    ///
+    /// Written as an ATTACK rather than a review, because a checklist finds
+    /// what I thought of and an attack finds what I did not. Every case below
+    /// is a value shape that survives at least one of the guards; the test
+    /// asserts each is rejected AND prints the reason, so a shape that starts
+    /// being refused for the WRONG reason is visible in the output rather than
+    /// hidden behind a bare `is_err()`.
+    ///
+    /// The reason strings matter: refusing everything with one message would
+    /// pass this test while destroying the ability to tell a signature failure
+    /// from a shape rejection. `A6`/`A10`/`A11`/`A13` are the ones that reach
+    /// the new branch, so they are the regression net for §8.13 specifically.
+    ///
+    /// ⚠️ What this test does NOT establish: that no sixteenth shape exists.
+    /// It establishes that these fifteen do not, and names the mechanism each
+    /// dies on.
+    fn t(name: &str, msg: &str) -> (bool, String) {
+        let r = Message::try_from(msg, Addr::noop(), false);
+        (r.is_err(), format!("{name}: {:?}", r.as_ref().err()))
+    }
+
+    #[test]
+    fn adversarial_value_shapes_never_reach_the_signed_graph() {
+        let out = vec![
+        // A1: `_` is present but `>` is a STRING not an object
+        t("A1 >is-string", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":"nope"},"k":"x"}},"#":"a1"}"##),
+        // A2: `_` is a string
+        t("A2 _is-string", r##"{"put":{"~abc.def":{"_":"nope","k":"x"}},"#":"a2"}"##),
+        // A3: node is an ARRAY not an object
+        t("A3 node-is-array", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"x"}},"#":"a3"}"##),
+        // A4: value is a string that parses to an ARRAY (not object)
+        t("A4 value-array", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"[1,2,3]"}},"#":"a4"}"##),
+        // A5: value is a string that parses to a NUMBER
+        t("A5 value-number", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"42"}},"#":"a5"}"##),
+        // A6: value parses to object with only "m" (no "s")
+        t("A6 m-no-s", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\"m\":\"x\"}"}},"#":"a6"}"##),
+        // A7: value parses to object with "s" as non-string
+        t("A7 s-not-str", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\"m\":{\"a\":1},\"s\":123}"}},"#":"a7"}"##),
+        // A8: value parses to object with ":" only (no "~")
+        t("A8 colon-no-tilde", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\":\":\"x\"}"}},"#":"a8"}"##),
+        // A9: `>` names the key but node value is a LINK object (not string)
+        t("A9 value-link", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":{"#":"~abc.def"}}},"#":"a9"}"##),
+        // A10: `>` names a key, node has TWO children (one envelope-free)
+        t("A10 two-kids", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1,"j":2}},"k":"{\"m\":\"x\",\"s\":\"y\"}","j":"{}"}},"#":"a10"}"##),
+        // A11: nested object deeper
+        t("A11 nested", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\"a\":{\"m\":\"x\",\"s\":\"y\"}}"}},"#":"a11"}"##),
+        // A12: `_` present, `>` empty object, but child named "" (empty key)
+        t("A12 empty-key", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"":1}},"":"x"}},"#":"a12"}"##),
+        // A13: uppercase/tilde confusion -> "~ABC.DEF" soul
+        t("A13 uppercase", r##"{"put":{"~ABC.DEF":{"_":{"#":"~ABC.DEF",">":{"k":1}},"k":"{}"}},"#":"a13"}"##),
+        // A14: null value
+        t("A14 null", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":null}},"#":"a14"}"##),
+        // A15: bool value
+        t("A15 bool", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":true}},"#":"a15"}"##),
+        ];
+
+        for (it_is_err, s) in &out { eprintln!("{}{}", if *it_is_err {"REJECTED "} else {"*** ACCEPTED *** "}, s); }
+        for (it_is_err, s) in &out {
+            assert!(*it_is_err, "adversarial shape reached the signed graph: {s}");
+        }
+    }
+
     /// The alias registry still requires `_`/`>`. The metadata gate runs
     /// BEFORE `owner_key` is derived, so it applies to `~@` souls even though
     /// their children are then skipped by signature verification.
