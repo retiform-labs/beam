@@ -6,7 +6,9 @@
 //!
 //! Certificate format (pre-signing):
 //! ```json
-//! { "c": ["pubkey1", "pubkey2"],   // certificants
+//! { "c": ["pubkey1", "pubkey2"],   // certificants — an ARRAY for 2+, or a
+//!                                  // bare STRING for exactly one, or the
+//!                                  // bare "*" wildcard (gun collapses it)
 //!   "e": 1716460800000,            // expiry (optional, ms since epoch)
 //!   "r": ".*",                     // read policy (optional)
 //!   "w": ".*",                     // write policy (optional)
@@ -19,6 +21,41 @@
 use super::{KeyPair, SeaError};
 use super::policy::{Policy, policy_allows};
 use serde_json::Value as JsonValue;
+
+/// Render the `c` claim in the exact wire form gun.js emits.
+///
+/// `gun/sea/certify.js:16-33` collapses the comment's input before signing:
+///
+/// * a list containing `"*"` collapses to the bare string `"*"`
+///   (`certify.js:19`) -- the wildcard subsumes every named certificant;
+/// * a single certificant collapses to a bare string (`certify.js:22`);
+/// * anything else stays an array, members in the order given.
+///
+/// Emitting an array where gun emits a string is not cosmetic: gun's
+/// membership test is `data.c === certificant || data.c.indexOf('*' ||
+/// certificant) > -1` (`gun/sea/index.js:102`), and `'*' || certificant`
+/// evaluates to `'*'`. For `c: ["someone"]` both arms are false, so **a gun
+/// peer rejects every certificate BEAM issues**. See [`is_certified`] for the
+/// consuming half of the same defect.
+///
+/// An EMPTY slice yields `[]`, which certifies nobody. Gun refuses to issue a
+/// certificate at all in that case (`certify.js:35`); BEAM instead emits the
+/// honest empty claim, which [`parse_certificate`] accepts and
+/// [`Certificants::certifies`] denies to everyone.
+fn certificants_json(certificants: &[String]) -> JsonValue {
+    if certificants.iter().any(|c| c == "*") {
+        return JsonValue::String("*".to_string());
+    }
+    match certificants {
+        [] => JsonValue::Array(Vec::new()),
+        [only] => JsonValue::String(only.clone()),
+        many => JsonValue::Array(
+            many.iter()
+                .map(|s| JsonValue::String(s.clone()))
+                .collect(),
+        ),
+    }
+}
 
 /// Build and sign a capability certificate.
 ///
@@ -34,7 +71,7 @@ pub async fn certify(
     policies: Option<&JsonValue>,
 ) -> Result<JsonValue, SeaError> {
     let mut cert = serde_json::json!({
-        "c": certificants,
+        "c": certificants_json(certificants),
     });
 
     if let Some(pol) = policies {
@@ -919,6 +956,116 @@ mod tests {
         assert!(
             verify_certificate_raw(m, &bad, &owner.pub_key).is_err(),
             "a corrupted signature must not verify"
+        );
+    }
+
+    // ── T2.5: certificate interoperability, both directions ──────────────
+    //
+    // Gun emits a BARE STRING for a single certificant and an ARRAY for two or
+    // more (`gun/sea/certify.js:16-33`). Before this change BEAM always emitted
+    // an array and could only consume an array, so it was incompatible with
+    // gun in BOTH directions.
+
+    /// ⭐ THE ISSUANCE DEFECT: one certificant must be a bare string.
+    ///
+    /// Gun's membership test is `data.c === certificant ||
+    /// data.c.indexOf('*' || certificant) > -1`, and `'*' || certificant` is
+    /// `'*'`. Against `c: ["someone"]` both arms are false, so a gun peer cannot
+    /// certify anyone from a BEAM-issued single-certificant certificate.
+    #[tokio::test]
+    async fn cert_issue_single_certificant_is_a_bare_string() {
+        let authority = generate_pair().await.unwrap();
+        let alice = generate_pair().await.unwrap();
+
+        let cert = certify(
+            &authority,
+            std::slice::from_ref(&alice.pub_key),
+            Some(&json!({"w": "shared/"})),
+        )
+        .await
+        .unwrap();
+        let payload = verify_certificate(&cert, &authority.pub_key).unwrap();
+
+        assert_eq!(
+            payload["c"], json!(alice.pub_key),
+            "a single certificant must be a bare STRING, not a 1-element array \
+             -- gun cannot verify the array form"
+        );
+        assert!(
+            !payload["c"].is_array(),
+            "gun collapses a 1-element certificants list; BEAM must match"
+        );
+    }
+
+    /// Two certificants stay an array, in the order given.
+    #[tokio::test]
+    async fn cert_issue_two_certificants_is_an_array_in_order() {
+        let authority = generate_pair().await.unwrap();
+        let alice = generate_pair().await.unwrap();
+        let bob = generate_pair().await.unwrap();
+
+        let cert = certify(
+            &authority,
+            &[bob.pub_key.clone(), alice.pub_key.clone()],
+            Some(&json!({"w": "shared/"})),
+        )
+        .await
+        .unwrap();
+        let payload = verify_certificate(&cert, &authority.pub_key).unwrap();
+
+        assert_eq!(
+            payload["c"],
+            json!([bob.pub_key.clone(), alice.pub_key.clone()]),
+            "two certificants must remain an array, preserving order"
+        );
+    }
+
+    /// A `"*"` anywhere in the list collapses the WHOLE claim to the bare `"*"`.
+    #[tokio::test]
+    async fn cert_issue_wildcard_collapses_to_bare_star() {
+        let authority = generate_pair().await.unwrap();
+        let alice = generate_pair().await.unwrap();
+
+        // `"*"` first.
+        let cert = certify(
+            &authority,
+            &["*".to_string(), alice.pub_key.clone()],
+            Some(&json!({"w": "shared/"})),
+        )
+        .await
+        .unwrap();
+        let payload = verify_certificate(&cert, &authority.pub_key).unwrap();
+        assert_eq!(
+            payload["c"],
+            json!("*"),
+            "a list containing '*' collapses to the bare string '*'"
+        );
+
+        // `"*"` last -- order must not matter.
+        let cert2 = certify(
+            &authority,
+            &[alice.pub_key.clone(), "*".to_string()],
+            Some(&json!({"w": "shared/"})),
+        )
+        .await
+        .unwrap();
+        let payload2 = verify_certificate(&cert2, &authority.pub_key).unwrap();
+        assert_eq!(payload2["c"], json!("*"), "position of '*' is irrelevant");
+    }
+
+    /// An empty list certifies nobody and must not become `"*"`.
+    #[tokio::test]
+    async fn cert_issue_empty_list_certifies_nobody() {
+        let authority = generate_pair().await.unwrap();
+        let cert = certify(&authority, &[], Some(&json!({"w": "shared/"})))
+            .await
+            .unwrap();
+        let payload = verify_certificate(&cert, &authority.pub_key).unwrap();
+
+        assert_eq!(payload["c"], json!([]), "an empty list stays empty");
+        assert!(
+            !is_certified(&payload, "anyone"),
+            "an empty certificate must authorise nobody"
         );
     }
 
