@@ -5,6 +5,7 @@
 pub mod certify;
 pub mod decrypt;
 pub mod lex;
+pub mod policy;
 pub mod encrypt;
 pub mod pair;
 pub mod secret;
@@ -264,6 +265,7 @@ pub use secret::secret_sync;
 pub use user::{accept_grant, verify_trust};
 pub use certify::{CertError, Certificate, Certificants, check_cert, parse_certificate};
 pub use lex::{Lex, lex_match, match_exact};
+pub use policy::{Policy, path_of, policy_allows};
 
 /// Compute proof-of-work or content hash
 pub async fn work(data: &[u8], salt: Option<&[u8]>, opts: WorkOptions) -> Result<String, SeaError> {
