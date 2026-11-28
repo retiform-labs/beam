@@ -58,6 +58,40 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::convert::TryInto;
 
+/// Decode a Gun.js signature, accepting both base64 alphabets.
+///
+/// Gun.js emits signatures as **standard padded base64** — `gun/sea/sign.js`
+/// does `Buffer.from(sig, 'binary').toString(opt.encode || 'base64')` and
+/// `gun/sea/verify.js` reads it back the same way. That alphabet uses `+`, `/`
+/// and `=` padding.
+///
+/// BEAM historically emitted **base64url-no-pad** (`-`, `_`, no padding), and
+/// signatures in that form are still on disk in user graph nodes and in
+/// `~pub/grant/...` payloads. Rejecting them would strand every account and
+/// every grant written before this change, so we accept both — standard first
+/// (what a Gun peer sends), url-safe as the fallback.
+///
+/// # Why the length assertion is load-bearing
+///
+/// A permissive decoder that returns an empty or short buffer would let a
+/// truncated signature through to `Signature::from_slice`, which fails anyway —
+/// but a *zero-length* decode is not a signature at all, and silently treating
+/// "could not decode" as "decoded to nothing" turns every malformed input into
+/// a crypto error with a misleading message. We assert exactly 64 bytes
+/// (`r || s` for P-256) and return [`SeaError::VerificationFailed`] otherwise.
+fn decode_signature(s_b64: &str) -> Result<[u8; 64], SeaError> {
+    let bytes = BASE64_STANDARD
+        .decode(s_b64)
+        .or_else(|_| BASE64_URL_SAFE_NO_PAD.decode(s_b64))
+        .map_err(|_| SeaError::VerificationFailed)?;
+
+    if bytes.len() != 64 {
+        return Err(SeaError::VerificationFailed);
+    }
+
+    bytes.try_into().map_err(|_| SeaError::VerificationFailed)
+}
+
 /// Verify an ECDSA P-256 signature over **exactly** the given bytes.
 ///
 /// This is the single primitive both public entry points funnel through. It
@@ -96,18 +130,9 @@ fn verify_bytes(covered: &[u8], s_b64: &str, pub_key: &str) -> Result<(), SeaErr
     let verifying_key = VerifyingKey::from_sec1_bytes(&pub_bytes)
         .map_err(|e| SeaError::Crypto(format!("invalid public key: {}", e)))?;
 
-    // Decode signature (r||s, 64 bytes)
-    let sig_bytes = BASE64_URL_SAFE_NO_PAD
-        .decode(s_b64)
-        .map_err(|_| SeaError::VerificationFailed)?;
-
-    if sig_bytes.len() != 64 {
-        return Err(SeaError::VerificationFailed);
-    }
-
-    let sig_array: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| SeaError::VerificationFailed)?;
+    // Decode signature (r||s, 64 bytes) — see `decode_signature` for why both
+    // base64 alphabets are accepted and why the length is asserted there.
+    let sig_array = decode_signature(s_b64)?;
 
     let signature = Signature::from_slice(&sig_array).map_err(|_| SeaError::VerificationFailed)?;
 
@@ -145,7 +170,9 @@ fn parse_or_string(text: &str) -> Value {
 ///     when the input is not a string; or
 ///   * a quoted JSON string — `"{\"hello\":\"world\"}"`, the plain-signature
 ///     shape.
-/// * `s_b64` — signature, raw 64-byte `r || s`, base64url-no-pad
+/// * `s_b64` — signature, raw 64-byte `r || s`. Accepted in **standard padded
+///   base64** (Gun.js's own encoding) or **base64url-no-pad** (what BEAM wrote
+///   before the parity fix). See [`decode_signature`].
 /// * `pub_key` — public key in `"x.y"` base64url format
 ///
 /// # Returns
@@ -274,6 +301,18 @@ mod tests {
         let digest = Sha256::digest(text.as_bytes());
         let sig: Signature = signing_key.sign(&digest);
         BASE64_URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    }
+
+    /// Same double-hash scheme, but encoded the way Gun.js actually emits it:
+    /// **standard padded base64**. `gun/sea/sign.js` does
+    /// `Buffer.from(sig,'binary').toString(opt.encode || 'base64')`.
+    fn gun_sign_text_standard(text: &str, pair: &KeyPair) -> String {
+        let priv_bytes = BASE64_URL_SAFE_NO_PAD.decode(&pair.priv_key).unwrap();
+        let priv_array: [u8; 32] = priv_bytes.try_into().unwrap();
+        let signing_key = SigningKey::from_bytes(&priv_array.into()).unwrap();
+        let digest = Sha256::digest(text.as_bytes());
+        let sig: Signature = signing_key.sign(&digest);
+        BASE64_STANDARD.encode(sig.to_bytes())
     }
 
     #[tokio::test]
@@ -555,4 +594,127 @@ mod tests {
         let single_b64 = BASE64_URL_SAFE_NO_PAD.encode(single.to_bytes());
         assert!(verify_sync_raw(m_text, &single_b64, &authority.pub_key).is_err());
     }
+    // ── B5: signature base64 alphabet (Gun.js parity) ─────────────────────
+
+    /// The real Gun.js signature carried by this crate's own fixture
+    /// (`message.rs` -> `valid_user_signed_data`). It contains `+`, `/` and `==`
+    /// — the three things `BASE64_URL_SAFE_NO_PAD` rejects — so it is the
+    /// single best proof that the decoder accepts a genuine Gun signature.
+    const REAL_GUN_SIG: &str = "JW+tFHHVBaY+zm/uzUoGVlogvXXQIA3vFNT0f0uX6tnnPGrRevDWzEmnVYy+ChxS6AJi5THiPyOc2HorIIM5wg==";
+    const REAL_GUN_PUB: &str = "BjxYTmcODm__M52FmMX_grHcafW0WiHpJUtVRCgEsZY._QiIs4tK22hebiZjGovtp3cHo1pAfYxoRODS_jyudA8";
+
+    /// Regression 10a — the REAL Gun signature string decodes under our
+    /// decoder. This is the B5 defect named: before the fix,
+    /// `BASE64_URL_SAFE_NO_PAD.decode(REAL_GUN_SIG)` errored, so no genuine
+    /// Gun.js signature could ever verify.
+    #[test]
+    fn decode_signature_accepts_a_real_gun_signature() {
+        assert!(
+            REAL_GUN_SIG.contains('+') && REAL_GUN_SIG.contains('/') && REAL_GUN_SIG.contains("=="),
+            "fixture must exercise the standard alphabet, else it proves nothing"
+        );
+        assert!(
+            BASE64_URL_SAFE_NO_PAD.decode(REAL_GUN_SIG).is_err(),
+            "the url-safe decoder must REJECT it — that is the defect being fixed"
+        );
+        let sig = decode_signature(REAL_GUN_SIG).expect("standard base64 must decode");
+        assert_eq!(sig.len(), 64);
+    }
+
+    /// Regression 10b — the same real Gun signature verifies END TO END over
+    /// the exact bytes of the object it covers.
+    ///
+    /// The signed text is reconstructed the way `message.rs::verify_sig` builds
+    /// it for the legacy format: `{"#": soul, ".": child, ":": data, ">": ts}`.
+    /// `serde_json` sorts keys alphabetically (`#` `.` `:` `>`), which is the
+    /// insertion order that shape uses, so the bytes are reproducible.
+    #[test]
+    fn verify_bytes_accepts_a_real_gun_signature() {
+        let node_soul = "~BjxYTmcODm__M52FmMX_grHcafW0WiHpJUtVRCgEsZY._QiIs4tK22hebiZjGovtp3cHo1pAfYxoRODS_jyudA8";
+        let profile_soul = "~BjxYTmcODm__M52FmMX_grHcafW0WiHpJUtVRCgEsZY._QiIs4tK22hebiZjGovtp3cHo1pAfYxoRODS_jyudA8/profile";
+        // Exactly the object `message.rs::verify_sig` builds for the legacy
+        // `{: , ~: }` wire format, for the `profile` child of the user node.
+        let signed = json!({
+            "#": node_soul,
+            ".": "profile",
+            ":": { "#": profile_soul },
+            ">": 1653463165115u64
+        });
+        let covered = signed.to_string();
+
+        verify_bytes(covered.as_bytes(), REAL_GUN_SIG, REAL_GUN_PUB)
+            .expect("a genuine Gun.js signature must verify over its exact bytes");
+    }
+
+    /// Adversarial 10c — a truncated or over-long signature is REJECTED, never
+    /// silently decoded to zero bytes.
+    #[test]
+    fn decode_signature_rejects_wrong_length() {
+        let truncated = &REAL_GUN_SIG[..REAL_GUN_SIG.len() - 8];
+        assert!(
+            decode_signature(truncated).is_err(),
+            "a truncated signature must be rejected"
+        );
+
+        assert!(decode_signature(&BASE64_STANDARD.encode([0xABu8; 65])).is_err());
+        assert!(decode_signature(&BASE64_STANDARD.encode([0xABu8; 32])).is_err());
+        assert!(decode_signature("").is_err());
+        assert!(decode_signature("!!!not base64!!!").is_err());
+    }
+
+    /// Adversarial 10d — BACKWARD COMPAT: the same 64 bytes verify in either
+    /// alphabet. Old BEAM data (url-safe) must keep working alongside Gun's
+    /// (standard); neither may be privileged into a rejection of the other.
+    #[tokio::test]
+    async fn verify_sync_raw_accepts_both_signature_alphabets() {
+        let pair = generate_pair().await.unwrap();
+        let text = r#"{"c":["cert"],"w":"skills/"}"#;
+
+        let standard = gun_sign_text_standard(text, &pair);
+        let urlsafe = gun_sign_text(text, &pair);
+
+        assert_eq!(
+            BASE64_STANDARD.decode(&standard).unwrap(),
+            BASE64_URL_SAFE_NO_PAD.decode(&urlsafe).unwrap(),
+            "the two encodings must carry identical bytes"
+        );
+        assert_ne!(standard, urlsafe, "the two spellings must actually differ");
+
+        assert!(
+            verify_sync_raw(text, &standard, &pair.pub_key).is_ok(),
+            "standard padded base64 (what Gun sends) must verify"
+        );
+        assert!(
+            verify_sync_raw(text, &urlsafe, &pair.pub_key).is_ok(),
+            "base64url-no-pad (what BEAM wrote before the fix) must still verify"
+        );
+    }
+
+    /// Round-trip 10e — `sign` emits the STANDARD alphabet, not url-safe.
+    #[tokio::test]
+    async fn sign_emits_standard_base64_alphabet() {
+        let pair = generate_pair().await.unwrap();
+        let signed = sign(&json!({"hello": "world"}), &pair).await.unwrap();
+        let s = signed["s"].as_str().expect("s is a string");
+
+        assert!(
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='),
+            "signature must use only the standard alphabet [A-Za-z0-9+/=], got {}",
+            s
+        );
+        assert!(
+            !s.contains('-') && !s.contains('_'),
+            "signature must NOT contain url-safe characters, got {}",
+            s
+        );
+        assert_eq!(s.len(), 88, "64 bytes padded to a multiple of 4 is 88 chars");
+        assert!(s.ends_with("=="), "64 bytes always pads with ==, got {}", s);
+
+        assert_eq!(
+            verify_sync(&signed, &pair.pub_key).unwrap(),
+            json!({"hello": "world"})
+        );
+    }
+
 }

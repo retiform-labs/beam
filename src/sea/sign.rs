@@ -4,7 +4,7 @@
 //! `{"m": message, "s": signature}` where:
 //!
 //! - `m` is the JSON-serialized message
-//! - `s` is the base64url-no-pad encoded 64-byte signature (r || s)
+//! - `s` is the **standard padded base64** encoded 64-byte signature (r || s)
 //!
 //! # Double hashing — load-bearing for wire compatibility
 //!
@@ -21,6 +21,15 @@
 //! digest to `sign()`, producing `SHA256(SHA256(message))` — exactly the shape
 //! [`crate::message`]'s `verify_sig` already uses for the legacy `{":","~"}`
 //! wire format.
+//!
+//! # Signature encoding — load-bearing for wire compatibility
+//!
+//! Gun.js emits signatures as **standard padded base64** and the public key as
+//! **base64url-no-pad**. `gun/sea/sign.js` does
+//! `Buffer.from(sig, 'binary').toString(opt.encode || 'base64')`, and
+//! `gun/sea/pair.js` builds `key.pub` from a JWK export whose `x`/`y` coordinates
+//! are base64url. We mirror each separately; see the inline comment at the
+//! encode site.
 //!
 //! # Blocking
 //!
@@ -96,8 +105,20 @@ pub async fn sign(data: &Value, pair: &KeyPair) -> Result<Value, SeaError> {
         let signature: Signature = signing_key.sign(&digest);
         let sig_bytes = signature.to_bytes();
 
-        // Encode signature as base64 (r||s, 64 bytes)
-        let sig_b64 = BASE64_URL_SAFE_NO_PAD.encode(&sig_bytes[..]);
+        // Encode the signature in STANDARD padded base64 (r||s, 64 bytes).
+        //
+        // `gun/sea/sign.js` emits it with
+        // `shim.Buffer.from(sig, 'binary').toString(opt.encode || 'base64')`
+        // — Node's `'base64'`, i.e. the standard alphabet, `+` `/`, `=`
+        // padding. `gun/sea/verify.js` reads it back the same way
+        // (`shim.Buffer.from(json.s, opt.encode || 'base64')`), so anything
+        // else is undecodable by a Gun.js peer.
+        //
+        // The PUBLIC KEY is a different case and stays base64url-no-pad:
+        // `gun/sea/pair.js` builds `key.pub` as `x + '.' + y` from a **JWK**
+        // export, and JWK coordinates are base64url. Two encodings, two
+        // reasons — do not "unify" them.
+        let sig_b64 = BASE64_STANDARD.encode(&sig_bytes[..]);
 
         // Return in Gun.js format: {m: message, s: signature}
         Ok(serde_json::json!({
