@@ -2730,19 +2730,29 @@ mod tests {
         }
     }
 
-    /// A sibling that IS named in `>` must still be rejected when an unstated
-    /// child rides beside it. This is the mixed frame: one legitimately
-    /// signed child, one forged neighbour.
+    /// A child that has NO entry in `>` must be rejected even when `>` itself
+    /// is present and non-empty.
     ///
-    /// Distinct from the two above because `timestamps` is non-empty here, so
-    /// neither metadata check fires — only the per-child sweep catches it.
+    /// ⚠️ **THE FIXTURE IS THE WHOLE TEST HERE, and the first version got it
+    /// wrong.** It put a plain-string sibling beside the forged key, and a
+    /// plain string in signed space is rejected by the *pre-existing*
+    /// non-envelope guard — so the test passed in the reverted state for a
+    /// reason that had nothing to do with the property it names. Found by
+    /// running the falsifier and getting 2 reds where 3 were predicted
+    /// (`falsifier_reality_check` §⑫: a fixture that can fail for two reasons
+    /// names neither).
+    ///
+    /// This fixture discriminates: `>` names a key that does not exist in the
+    /// node, so the verification loop visits zero children and finds nothing
+    /// wrong. Only the per-child sweep can catch `evil`, and only if the sweep
+    /// exists. Verified both ways — ACCEPTED when the sweep is disabled.
     #[test]
     fn unstated_sibling_beside_a_stated_child_is_rejected() {
-        let msg = r##"{"put": {"~abc.def": {"_": {"#": "~abc.def", ">": {"legit": 1700000000000}}, "legit": "x", "evil": "forged"}}, "#": "mixedsib01"}"##;
+        let msg = r##"{"put": {"~abc.def": {"_": {"#": "~abc.def", ">": {"stated_but_absent": 1700000000000}}, "evil": "forged"}}, "#": "mixedsib01"}"##;
         assert!(
             Message::try_from(msg, Addr::noop(), false).is_err(),
-            "a child absent from `>` must be rejected even when a sibling is \
-             present there — gun: `no state.`"
+            "a child with no entry in `>` must be rejected even when `>` is \
+             present and non-empty — gun: `no state.`"
         );
     }
 
