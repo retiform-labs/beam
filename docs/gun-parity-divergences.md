@@ -933,11 +933,16 @@ the signed bytes.
    plant a scalar-`m` `{m,s}` value at any location and the relay **accepts and stores it** (T4a–T5 above).
    Exploiting that requires a victim to have signed a *scalar* payload and the attacker to
    have seen the blob; Gun's own writer emits old-format, so such a blob does not arise from ordinary Gun
-   use. **MEASURED 2026-11-28 16:12 ET — Gun DOES re-propagate it.** Two idle Gun clients subscribed to a soul
-   that did not yet exist; a third party then wrote a scalar-`m` `{m,s}` blob to it over a raw WebSocket.
-   **Both idle clients received the token without requesting it**, and the write drew no error. So an
-   accepted `{m,s}` is stored, served to readers, **and pushed to already-connected peers** — it is
-   relay-mediated, not a local-acceptance curiosity.
+   use. **MEASURED 2026-11-28 17:19 ET — the relay STORES it and SERVES it on read; it is NOT broadcast.**
+   ⚠️ **Corrected — an earlier version of this paragraph claimed it was "pushed to already-connected
+   peers". That probe used `.get().on()`, which is a SUBSCRIPTION, so it measured ordinary pub/sub and
+   could not falsify the claim it was drawing.** The discriminating probe: a raw WebSocket peer connected
+   to the relay which **never sent a get** for the soul received **zero** frames containing the token,
+   while the value was independently confirmed stored (`STORED`, no wire error). **⇒ What is established
+   is that acceptance is RELAY-MEDIATED, not local — a planted blob becomes available to anyone who later
+   reads that location. It is not pushed to peers that did not ask.**
+   ⚠️ **STILL UNMEASURED: whether the relay re-serves a planted blob to a peer that was OFFLINE at write
+   time and reads later.** Expected yes (it is stored), but not probed.
 4. **The `9e15` LWW-hijack: Gun NEVER STORES such a write — and BEAM applies it at once.** ⚠️ **Corrected
    2026-11-28: the earlier text here said "Gun is slow" and gave a 24.86-day fire time. BOTH WERE WRONG.**
    `gun.js:369-372` defers by `MD` and **re-invokes `ham` on expiry with `state` still `> now`**, so it
@@ -945,7 +950,7 @@ the signed bytes.
    million hops ≈ 285,000 years** — 24.86 days was ONE HOP presented as the total, and a maintainer checks
    that against their own constant in one line.
    **And the `return;` at `:372` exits `ham` BEFORE the `root.on('put', …)` emit at `:382`**, which is what
-   `lib/store.js:14` listens to. The frame is therefore **never stored at all** — it survives only as a
+   SEA hooks (`sea/index.js:10`) and any storage adapter. The frame is therefore **never stored at all** — it survives only as a
    pending `setTimeout` closure, re-armed each hop, and is lost on process restart.
    **Measured (T3):** a `9e15` write at a fresh soul produced **no error and no stored value** — neither
    persisted nor propagated, and silently so. **⇒ THE ACCURATE DIVERGENCE IS IN OPPOSITE DIRECTIONS from
