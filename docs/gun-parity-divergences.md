@@ -125,7 +125,7 @@ c == putter   ||   c == "*"   ||   (is_array(c) && (c.contains(putter) || c.cont
 
 **Pinned.** `cert_multi_certificant_allowed` and `cert_multi_certificant_gun_denies_all` (`src/sea/certify.rs`) — **both behaviours pinned side by side**, exactly as §2 requires: one asserts BEAM certifies a two-element `c`, the other asserts Gun denies it. `Certificants` (`src/sea/certify.rs:225`) has `One`/`Many`; `certifies()` (`:242`) implements the exact-or-wildcard rule.
 
-⚠️ **The old `is_certified` (`src/sea/certify.rs:136-142`) is still array-only** (`as_array()`) and still diverges from Gun in the opposite direction — it rejects a bare-string `c`, which Gun accepts. It has not been retired; `verify_trust` still calls the lossy path (§8.3). **Two membership functions now coexist with opposite string-handling.** That is a live inconsistency, named here, not fixed.
+✅ **The array-only half of this is FIXED** (`2963034`): `is_certified` now parses through `Certificants::from_json`, the same parser `parse_certificate` uses, so the two cannot drift on string-vs-array handling. **§8.3 WAS THE OTHER HALF, IT WAS REAL, AND IT IS NOW FIXED** (`a059e56`) — see that section. `verify_trust` called the lossy `verify_certificate`, which re-serialises through `serde_json`'s alphabetical `BTreeMap` and therefore reproduced only the Node/yson byte order; a browser-origin gun certificate is signed in **insertion** order and was rejected outright. `verify_trust` now parses with a `RawValue` borrow and calls `verify_certificate_raw`. **The intermediate 2026-11-28 note in this paragraph — that gun "deep-sorts its signed bytes" and the lossy path was therefore harmless — was itself wrong: it measured the Node configuration only, and the browser bundle `gun.js` ships no yson sort.** (This paragraph has now been wrong twice for two different reasons: it once called `is_certified` array-only and cited `certify.rs:136-142`, where the function had already been replaced and the line number was a timestamp.)
 
 ### §4.2 Wildcard certificants match on a SUBSTRING in Gun
 
@@ -430,17 +430,87 @@ A random 9-byte salt contains a byte ≥ 0x80 with **probability 511/512**. **So
 
 **Pinned** by `owner_backup_roundtrips_through_accept_grant` and `owner_backup_written_by_old_writer_is_unrecoverable` (`src/sea/user.rs`).
 
-### §8.3 `verify_trust` calls the LOSSY verifier
+### §8.3 `verify_trust` called the LOSSY verifier — **REAL, and FIXED at the call site**
 
-`src/sea/user.rs:486` — `verify_certificate(&cert, authority_pubkey).map_err(|_| SeaError::VerificationFailed)?`.
+> ⚠️ **THIS SECTION HAS NOW BEEN WRONG IN BOTH DIRECTIONS. Read the whole thing before citing any sentence in it.** It was first a false caution, then a false all-clear. Both errors had the same root: a measurement of one gun configuration generalised to "gun".
 
-`verify_certificate` is the **lossy** path (see §7 and `src/sea/certify.rs:70-91`): it verifies an already-parsed `Value`, which `serde_json` re-serialises **alphabetically** because this crate has no `preserve_order` feature (`grep -c preserve_order Cargo.toml` → **0**; `serde_json` is declared with only `raw_features` at `Cargo.toml:27`).
+`src/sea/user.rs` — `verify_trust` read the stored certificate text, parsed it into a `serde_json::Value`, and called `verify_certificate` on the parsed value. That is the lossy path, and it was **wrong** for real peer certificates.
 
-**⇒ `verify_trust` rejects any certificate carrying two or more of `r`/`w`/`rb`/`wb`**, because Gun's insertion order `{c,e,r,w,rb,wb}` differs from alphabetical `{c,e,r,rb,w,wb}`. A shallow `{c,w}` cert happens to sort identically and therefore verifies either way — **which hides the defect whenever the test uses the easy shape.**
+#### The mechanism
 
-**Why not fixed.** It is out of the T2 scope and the fix is a one-line swap to `verify_certificate_raw` plus threading the raw `m` text to that call site. **Named, not fixed.**
+Gun has **two** `JSON.stringifyAsync` implementations, and which one is installed at `SEA.sign` time decides the byte order of the signed certificate:
 
-**Pinned.** `verify_certificate_raw_rejects_alphabetical_reserialisation` (`src/sea/certify.rs:305`) pins the `_raw` side. **Nothing pins `verify_trust`'s behaviour on a block-shaped cert** — the defect is live.
+| implementation | installed by | order it emits |
+|---|---|---|
+| plain `JSON.stringify` | `gun/sea/shim.js`, as a `\|\|=` fallback | **insertion order** |
+| deep key sort, `Object.keys(data).sort()` (`lib/yson.js:199`) | `gun/lib/yson.js`, an **override** | **alphabetical** |
+
+`gun/index.js` (Node) pulls yson in. The browser bundle `gun.js` does **not** — measured: `grep -c 'Object.keys(data).sort' gun.js` → **0**, and both `JSON.stringifyAsync` assignments inside it are the plain `||` fallback.
+
+So a Node peer signs **alphabetical** bytes and a browser peer signs **insertion-ordered** bytes. Both are genuine gun.
+
+#### The measurement
+
+Over the identical `{c,e,r,w,rb,wb}` certificate shape, captured from real gun (`tests/wire-live/gen_cert_sign_order.mjs`):
+
+```
+yson  (Node)    {"c":"*","e":4102444800000,"r":"r1","rb":"b1","w":"w1","wb":"b2"}
+plain (browser) {"c":"*","e":4102444800000,"r":"r1","w":"w1","rb":"b1","wb":"b2"}
+bytes_differ: true
+```
+
+`serde_json` has no `preserve_order` (`grep -c preserve_order Cargo.toml` → **0**), so its `BTreeMap` always emits alphabetical. Therefore:
+
+- `verify_certificate` (lossy) reproduces the **yson** order exactly, and **cannot** reproduce the browser order.
+- `verify_certificate_raw` verifies the text as received and reproduces **both**.
+
+⇒ A browser-origin certificate was rejected outright by `verify_trust`. The defect was real, and it was a **rejection** defect on a legitimate peer, not a permissive one.
+
+#### The fix
+
+`verify_trust` now parses with a `RawValue` borrow and calls `verify_certificate_raw`:
+
+```rust
+#[derive(serde::Deserialize)]
+struct TrustEnv<'a> {
+    m: &'a serde_json::value::RawValue,
+    s: &'a str,
+}
+let env: TrustEnv = serde_json::from_str(&cert_text).map_err(|_| SeaError::VerificationFailed)?;
+let payload = verify_certificate_raw(env.m.get(), env.s, authority_pubkey)
+    .map_err(|_| SeaError::VerificationFailed)?;
+```
+
+This mirrors `src/message.rs`'s wire-ingest gate, which already used exactly this shape (`CertEnv { m: &RawValue, s: &str }`), and `src/sea/mod.rs` already documented the distinction — *"it is NOT faithful for a real Gun.js certificate … For that shape use `verify_certificate_raw`."* **The trust path was the one call site that had not been converted, and the docstring above it said so.**
+
+#### Why this took three laps to get right
+
+The first claim (*"`verify_trust` rejects any cert with two or more of `r`/`w`/`rb`*"*) had the **right conclusion by accident** — object-`m` certs *were* being rejected — but it attributed them to a signature-algorithm mismatch when the cause was key order on one path. It was then rewritten to a false all-clear on the strength of one measured gun configuration.
+
+**The instrument that hid the second error is worth naming:** `tests/wire-live/sea_parity_probe.mjs`'s `envelopeText()` hashes via `shim.stringify`, which is the **sorted** variant. Every `m_text` the probe has ever produced is therefore alphabetical, regardless of which gun configuration emitted the certificate. Direction H could only exercise the yson branch, and passed.
+
+`direction_i_lossy_verifier_is_alphabetical_only_raw_is_faithful` (`tests/sea_cross_impl_parity.rs`) fixes the instrument: it consumes a **committed fixture carrying one certificate under each stringify mode** and asserts the four verdicts — raw accepts both; lossy accepts only the yson one.
+
+#### What remains true
+
+- The lossy path is **alphabetical-only**, not order-insensitive. Any future use of `verify_certificate` on a peer-supplied object-`m` envelope is a bug for the same reason.
+- Because the lossy path re-serialises, it *also* silently normalises any third key order into alphabetical — so it can accept a certificate whose wire order was never signed. `verify_certificate_raw` cannot: it verifies exactly what arrived. That is why raw is correct for peer input **on faithfulness grounds**, not merely because it happens to pass.
+
+#### Bounded residual divergence: number formatting
+
+Unrelated to key order, one divergence was found and bounded. Measured matrix (`shim.stringify` vs `JSON.stringify`):
+
+| value | gun | serde |
+|---|---|---|
+| `4102444800000` | `4102444800000` | `4102444800000` |
+| `4102444800000.5` | `4102444800000.5` | `4102444800000.5` |
+| `9007199254740993` | `9007199254740992` | `9007199254740992` |
+| `1e21` | `1e+21` | `1e21` | **DIFFERS** |
+| `1e-7` | `1e-7` | `1e-7` |
+
+`1e21` is the only measured divergence and is unreachable for a certificate: `e` is a ms-epoch expiry (~4.1e12 today) which serde renders as plain digits. **A bounded, named limit — not an assertion that no divergence exists anywhere.**
+
+**⚠️ A SEPARATE, REAL HAZARD ON THIS PATH — a fixture bug, not an implementation one.** `>` (the put state) is a float inside the signed bytes. `1795861042600` and `1795861042600.0` serialise differently, so reading a fixture's state through `as_f64()` re-introduces the `.0` and the signature check fails with *"could not verify signature"* — indistinguishable from an ACL defect. Any golden frame built from gun output must carry the state as a raw `serde_json::Value`. Pinned by the comment in `tests/wire_live.rs`.
 
 ### §8.4 Peer-side enforcement has never been observed
 
@@ -493,7 +563,7 @@ No escape for the escape, and no inverse. **`a__b` and `a/b` collide on the same
 
 ### §8.9 `src/sea/user.rs` has thin test coverage relative to its risk
 
-Measured: **866 lines, 5 test attributes** at `886a22e` (it was 536 lines / 0 attributes before the T3.1 lap added the five `accept_grant_*` tests). That ratio is the reason §8.2 and §8.3 both lived undetected. `grant()`, `verify_trust()` and `encode_path()` still have no direct unit tests.
+Measured: **866 lines, 5 test attributes** at `886a22e` (it was 536 lines / 0 attributes before the T3.1 lap added the five `accept_grant_*` tests). That ratio is the reason §8.2 lived undetected — and the reason §8.3 was trusted without a measurement for four laps, which is how a false caution survived. **§8.3 then went wrong in the opposite direction when it was finally measured, and was corrected and fixed for real on a third lap** (see that section: the defect was genuine, the all-clear was not). `grant()`, `verify_trust()` and `encode_path()` still have no direct unit tests.
 
 **Correction to a figure carried in the plan:** the plan states *"536 LOC, 0 test attributes."* That was true at `b52e1fc` and is **stale** at HEAD — the T3.1 lap added both lines and tests. **Both numbers are stated here; the measured one governs.**
 
@@ -538,7 +608,7 @@ Everything below was verified **this session** against the named artifact. Nothi
 
 - `src/sea/sign.rs:104-105` — pre-hash then sign (double hash). `:121` — `BASE64_STANDARD.encode`.
 - `src/sea/verify.rs:82-95` — `decode_signature`, standard-first with url-safe fallback and a 64-byte assertion. `:117-120` — public key decoded as `BASE64_URL_SAFE_NO_PAD`. `:142-144` — double-hash verify.
-- `src/sea/certify.rs:40-47` — `certify` copies `e`,`r`,`w`,`rb`,`wb` from the policy object. `:57-68` — `check_expiry` uses the **wall clock**. `:92-99` — `verify_certificate` (lossy). `:125-133` — `verify_certificate_raw` (faithful). `:136-142` — `is_certified`, **array-only** via `as_array()`.
+- `src/sea/certify.rs:40-47` — `certify` copies `e`,`r`,`w`,`rb`,`wb` from the policy object. `:57-68` — `check_expiry` uses the **wall clock**. `:92-99` — `verify_certificate` (lossy). `:125-133` — `verify_certificate_raw` (faithful). `:136-142` — `is_certified`, **array-only** via `as_array()` — ⚠️ **STALE AT HEAD: fixed in `2963034`; `is_certified` now parses through `Certificants::from_json`.** The row is left as-read at `a89680f` because this table is a dated snapshot, not a current-state claim.
 - `src/sea/encrypt.rs:142-144` and `:228-229` — `BASE64_STANDARD` for `ct`/`iv`/`s` (was `BASE64_URL_SAFE_NO_PAD` before §8.1). `:54-82` — nonce length dispatch `U12`/`U15`.
 - `src/sea/decrypt.rs:230-232` — the test-side envelope builder, also standard.
 - `src/sea/user.rs:296-298` — `encode_path` = `path.replace('/', "__")`, no inverse. `:408` — owner backup via `encrypt(&json!(sec), pair, None)`. `:486` — `verify_trust` calls the lossy `verify_certificate`. `:548` — `accept_grant` derives the ECDH key. **866 lines, 5 test attributes.**
