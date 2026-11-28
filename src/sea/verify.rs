@@ -124,11 +124,11 @@ fn verify_bytes(covered: &[u8], s_b64: &str, pub_key: &str) -> Result<(), SeaErr
 /// when it is not JSON. Gun.js returns `t` unchanged when `shim.parse` throws,
 /// so a signature over a non-JSON string yields that string rather than an
 /// error.
-fn parse_or_string(text: &str) -> Result<Value, SeaError> {
-    Ok(match serde_json::from_str(text) {
+fn parse_or_string(text: &str) -> Value {
+    match serde_json::from_str(text) {
         Ok(v) => v,
         Err(_) => Value::String(text.to_string()),
-    })
+    }
 }
 
 /// Verify a Gun.js SEA envelope over the **exact bytes** of `m`.
@@ -181,7 +181,7 @@ pub fn verify_sync_raw(m_json: &str, s_b64: &str, pub_key: &str) -> Result<Value
         // string's content directly (its `sha()` does not re-quote a string).
         Value::String(inner) => {
             verify_bytes(inner.as_bytes(), s_b64, pub_key)?;
-            parse_or_string(&inner)
+            Ok(parse_or_string(&inner))
         }
         // Certificate shape: `m` is an object on the wire, and the object's own
         // text is what was hashed. Verifying the received text is the whole
@@ -228,7 +228,7 @@ pub fn verify_sync(signed_data: &Value, pub_key: &str) -> Result<Value, SeaError
         // Byte-exact path: delegate straight through.
         Value::String(inner) => {
             verify_bytes(inner.as_bytes(), signature, pub_key)?;
-            parse_or_string(inner)
+            Ok(parse_or_string(inner))
         }
         // Lossy path — see the doc comment above. We serialise once and accept
         // whatever byte order `serde_json` chooses.
