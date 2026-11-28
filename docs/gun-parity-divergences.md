@@ -1,6 +1,8 @@
 # BEAM × Gun.js SEA — Divergences from Reference Behaviour
 
-**Status:** live document · authored 2026-11-27 · repo `/home/guan/src/beam` · branch `master` · **verified against HEAD `a89680f`** · crate `beamdb` v0.19.2 · lib name `beam`.
+**Status:** live document · authored 2026-11-27 · repo `/home/guan/src/beam` · branch `master` · **§8 re-verified against HEAD `65d5425` on 2026-11-28; §1–§7 against `a89680f`** · crate `beamdb` v0.19.2 · lib name `beam`.
+
+⚠️ **A commit hash in this header is a timestamp, not a fact.** §8 is the section that rots fastest, because a closure changes it and nothing announces the change. Re-read the section you are about to rely on before relying on it.
 
 ⚠️ **The gate was landing while this document was written.** Authored against `886a22e`; re-verified section by section against `61231a2` (policy engine) and `a89680f` (wiring). Every BEAM citation below was read at `a89680f`.
 
@@ -381,7 +383,9 @@ crate::sea::check_cert(&cert, putter, crate::sea::path_of(node_id), child_key, p
 
 ## §8 KNOWN UNFIXED GAPS — the honest list
 
-Each of these is a real defect or an unmeasured claim. None is fixed. Each states what breaks.
+Each entry states what breaks, and **its own current status** — several on this list have since been fixed and are kept because the *mechanism* is the durable part.
+
+⚠️ **Read the status line on the section, never this sentence.** An earlier revision of this paragraph read *"None is fixed"* while five of the entries below were closed, which made a trust-anchor document assert the opposite of the tree. That is the failure mode this list is most prone to: a closure edits one section and reaches the index paragraph never.
 
 ### §8.1 `encrypt`/`decrypt` — CLOSED (2026-11-28). It was five defects, and the alphabet was the smallest
 
@@ -532,40 +536,50 @@ Gun's receiver runs *the same function* (`gun-js/sea/index.js:174-190`), so the 
 
 Covered as a designed difference in §4.4. Repeated here because it belongs on the *comparison* list too: when reading Gun logs, **the absence of an error is not evidence of acceptance.** A failed cert signature or a missing `w` reaches `gun-js/sea/index.js:126` and returns without `no()` and without `cb`.
 
-### §8.7 `~`-prefix divergence — SECURITY-RELEVANT, NEVER MEASURED
+### §8.7 `~`-prefix divergence — **BOTH CASES FIXED** (`2db5004`), and it was worse than "unmeasured"
 
-Two distinct cases, both from `SEA.opt.pub` at `gun-js/sea/index.js:207-216` vs BEAM's key extraction at `src/message.rs:723-729`.
+Both cases came from `SEA.opt.pub` (`gun-js/sea/index.js:206-216`) vs BEAM's key extraction. The defect was recorded as two unmeasured divergences; measurement turned them into **two independent bypasses**, plus a third defect underneath.
 
-**Case A — a `~` that is not the first character: `abc~def.ghi`.**
-- **Gun:** `s.split('~')` takes index `[1]` ⇒ treats this as an **owner graph** for `def.ghi`.
-- **BEAM:** `src/message.rs:876-880` only calls `verify_sig` when `node_id.chars().next() == '~'`. The first character is `a`, so **`verify_sig` is never called**, `is_public_space` stays `true`, and the put is accepted **unsigned** whenever `allow_public_space` is true.
-- **⇒ BEAM accepts unsigned what Gun treats as an owner-graph write.** This is the most serious item on this list.
-- **Never measured on a wire.**
+**Case A — a `~` that is not the first character: `abc~def.ghi`.** Gun's rule is `s.split('~')[1]` — **any** `~` with a pubkey-shaped second segment, not a first-character test. BEAM tested `node_id.chars().next() == '~'`, so for `abc~def.ghi` `verify_sig` was never called at all.
+- **Bypass 1:** a content-`~` soul was classified as public space and accepted **unsigned**, where Gun treats it as an owner-graph write.
+- **Bypass 2, and this one is the sharper:** even after correct classification, `verify_sig` `continue`d on a non-string / unparseable / non-object value — so a **plain string put into a genuinely signed `~<realpub>` soul passed, with `allow_public_space = false`.**
+- **Defect 3:** the graph-owner key was `&first_seg[1..]` — "drop the first byte" — so `abc~def.ghi` yielded `bc~def.ghi`. **Every write-certificate comparison downstream compared against a key no peer would ever issue a cert under.**
+- **Fixed `2db5004`:** `SoulSpace` (`src/message.rs:674`) now serves both the gate and the graph-owner key, so classification and key derivation cannot drift; the value-side `continue` became a rejection. Gun's one legitimate exception — the `pub` child whose value is the node's own key — is preserved.
+- **Pinned:** `unsigned_put_into_content_tilde_soul_is_rejected` · `unsigned_plain_value_into_tilde_soul_is_rejected` · `unsigned_link_into_tilde_soul_is_rejected` · `unsigned_number_into_tilde_soul_is_rejected` · `bare_pub_child_in_non_owner_signed_soul_is_rejected` · `claimed_pubkey_matches_gun_opt_pub`.
 
-**Case B — three segments: `~abc.def.ghi`.**
-- **Gun:** `split(pubcut).slice(0,2)` truncates to `abc.def`.
-- **BEAM:** `key` becomes `abc.def.ghi`; `src/message.rs:769-775` splits on `.` and takes the first two, so `ghi` is **silently discarded**. A signature over `abc.def` verifies against a soul naming `abc.def.ghi`.
-- **Divergent, unmeasured.**
+**Case B — three segments: `~abc.def.ghi`.** Gun's `split(pubcut).slice(0,2)` truncates to `abc.def`; BEAM's `claimed_pubkey` (`src/message.rs:607`) splits and `.take(2)`s, so it too yields `abc.def` and discards `ghi`. **These now agree** — `claimed_pubkey_matches_gun_opt_pub` pins `("abc~def.ghi.jkl", Some("def.ghi"))` directly.
 
-### §8.8 `encode_path` is not injective
+**⚠️ What is still NOT measured on a wire:** the peer-side receiver. Every one of these was measured by executing Gun's own `check.pub` in-process, not by standing up a second peer. See §8.4.
 
-`src/sea/user.rs:296-298`:
+### §8.8 `encode_path` was not injective — **BOUNDARY REJECT ADDED** (`4387879`)
+
+The encoding is unchanged and still not injective:
 
 ```rust
-fn encode_path(path: &str) -> String {
-    path.replace('/', "__")
+fn encode_path(path: &str) -> Result<String, SeaError> {
+    if path.contains("__") {
+        return Err(SeaError::InvalidPath(format!(
+            "path must not contain `__` (it is the encoded form of `/`): {:?}", path)));
+    }
+    Ok(path.replace('/', "__"))
 }
 ```
 
-No escape for the escape, and no inverse. **`a__b` and `a/b` collide on the same graph key.** A grant written for one path is readable through the other.
+`a__b` and `a/b` still map to the same string, so the collision is **still representable in the soul format**. What changed is that it is now **unreachable from the API**: `Path` values containing a literal `__` are refused with `SeaError::InvalidPath` before a node is written.
 
-**Why not fixed.** It is a soul-format change with a wide blast radius — every stored grant node uses this encoding. The honest alternatives are (a) escape the escape, (b) length-prefix, or (c) document the collision and reject ambiguous paths at the API boundary. **Decide with the enumeration in hand, not before.** Named, not fixed.
+**Why the encoding itself was not changed — and the condition under which that flips.** Re-encoding (escape-the-escape, or length-prefix) changes the key of **every stored grant and secret node**, which is a migration, not a fix. The boundary reject buys the safety without it. **⚠️ If paths ever become PEER-SUPPLIED rather than caller-supplied, this option disappears**: a hostile peer can emit `a__b` directly in a soul, and the boundary reject protects only our own writer. At that point the encoding must become injective, and the migration becomes mandatory.
+
+**Pinned:** `encode_path_rejects_literal_double_underscore` · `encode_path_accepts_nested_path` · `encode_path_boundary_cases` · `encode_path_would_collide_without_the_guard` (which spells the collision out explicitly rather than implying it) · `encode_path_is_one_way_by_design`.
 
 ### §8.9 `src/sea/user.rs` has thin test coverage relative to its risk
 
-Measured: **866 lines, 5 test attributes** at `886a22e` (it was 536 lines / 0 attributes before the T3.1 lap added the five `accept_grant_*` tests). That ratio is the reason §8.2 lived undetected — and the reason §8.3 was trusted without a measurement for four laps, which is how a false caution survived. **§8.3 then went wrong in the opposite direction when it was finally measured, and was corrected and fixed for real on a third lap** (see that section: the defect was genuine, the all-clear was not). `grant()`, `verify_trust()` and `encode_path()` still have no direct unit tests.
+**Measured at HEAD `65d5425`: 1,745 lines, 27 test attributes.** The recorded figures have been stale twice — the plan said 536 LOC / 0 attributes (true at `b52e1fc`), the first measurement said 866 / 5 (true at `886a22e`) — and **both were left in place as current text**, which is how a coverage claim rots downward.
 
-**Correction to a figure carried in the plan:** the plan states *"536 LOC, 0 test attributes."* That was true at `b52e1fc` and is **stale** at HEAD — the T3.1 lap added both lines and tests. **Both numbers are stated here; the measured one governs.**
+That ratio is the reason §8.2 lived undetected, and the reason §8.3 was trusted without a measurement for four laps, which is how a false caution survived. **§8.3 then went wrong in the opposite direction when it was finally measured, and was corrected and fixed for real on a third lap** (see that section: the defect was genuine, the all-clear was not).
+
+**`encode_path` now has five direct unit tests** (§8.8). **`grant()` and `verify_trust()` still have no direct unit test** — they are exercised only through `accept_grant_*`, which is a real gap and the reason §8.2 survived.
+
+**⚠️ EVERY NUMBER IN THIS SECTION IS A MEASUREMENT WITH A TIMESTAMP. Re-count before quoting it.** The instrument is `wc -l < src/sea/user.rs` and `grep -cE '^\s*#\[(tokio::)?test' src/sea/user.rs` — both one line, both cheap, and neither is a memory.
 
 ### §8.10 A subtle one — `certify()` emits `m` as a serialised STRING
 

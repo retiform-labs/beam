@@ -101,6 +101,53 @@ envelope and the certificate are simultaneously present:
   `--features persy,fjall` — deliberately not `--all-features`, which would
   also enable `strict-msg-id` and reject the message-id fixtures that encode
   Gun.js wire behaviour.
+- **A `wasm` job now exists.** There was none, and that is how a compile-time
+  `Send` assertion shipped correct-on-native and broken-on-wasm with every CI
+  job green: `Send` is a native-only property (wasm32 is single-threaded,
+  `spawn_local` wants `!Send`, and `tokio_with_wasm::time::Timeout` is not
+  `Send`). The job runs `cargo build --target wasm32-unknown-unknown --tests`
+  — a *build*, because the failure was in a `--tests` target that
+  `cargo build -p X` never compiles — plus `wasm-pack test --node` and the
+  control-node guard census.
+
+#### Fixed — WASM
+
+- **The bare-`pub` exception was gated on the child key only.** Gun
+  short-circuits an unsigned `pub` child only when
+  `'pub' === key && '~' + pub === soul` (`sea/index.js:128-131`). Without the
+  soul-shape condition BEAM accepted a bare `pub` in *any* signed soul.
+  Measured against Gun v0.2020.1241: `abc~def.ghi/pub = "def.ghi"` is rejected
+  with `Unverified data.` Pinned by
+  `bare_pub_child_in_non_owner_signed_soul_is_rejected`, whose fixture uses
+  `abc~def.ghi` precisely because the existing `~abc.def` test cannot
+  discriminate.
+- **Six wasm write-through loops did not skip `_` control node ids.** Each
+  adapter handles a put in two passes — a synchronous cache merge and an
+  asynchronous write-through — and only the cache pass carried the guard. For
+  `wasm_opfs` and `wasm_node_fs` the consequence was worse than a stray node:
+  those loops read the cache back and serialise it, so an unguarded iteration
+  wrote an *empty* node to disk under a sentinel's name. All 12 loops across
+  the three adapters are now guarded, pinned natively by
+  `tests/wasm_control_key_guard_census.rs` — a source scan, because the
+  adapters are `cfg(target_arch = "wasm32")` and no native test can call
+  `handle_put`.
+- **`public_user_futures_are_send` is now `cfg`-gated to non-wasm targets.**
+  The assertion is correct where `Send` is required and wrong where it is
+  actively forbidden.
+
+#### Fixed — browser test harness
+
+- **The Playwright suite was silently running against the wrong server.** Port
+  8080 is held on the dev host by `ferroxide`, the Proton mail bridge, which
+  answers `ERR_INVALID_AUTH_CREDENTIALS`. With `reuseExistingServer: true`
+  Playwright adopted it, and all five specs failed at `page.goto` with an auth
+  error that reads like a broken page rather than a port collision. Moved to
+  8137 and set `reuseExistingServer: false`: a test server that borrows
+  whatever already owns the port is not the server under test.
+- **Chromium pin updated 1148 → 1234.** Build 1148 is no longer obtainable;
+  Playwright 1.62.1 resolves 1234. The pin still selects a *full* chromium
+  build, never the `chrome-headless-shell` that silently kills pages running
+  wasm async runtimes.
 
 #### Security
 
