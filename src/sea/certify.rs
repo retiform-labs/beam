@@ -133,12 +133,34 @@ pub fn verify_certificate_raw(
     Ok(payload)
 }
 
-/// Check if a given pubkey appears in the certificants list.
+/// Check whether a certificate's `c` claim authorises `pubkey`.
+///
+/// Accepts every shape gun can emit (`gun/sea/certify.js:16-33`):
+///
+/// * a **bare string** equal to `pubkey`;
+/// * the bare string **`"*"`** (the wildcard, which certifies everyone);
+/// * an **array** containing `pubkey`;
+/// * an **array** containing `"*"`.
+///
+/// Dispatch is through [`Certificants`] rather than a hand-rolled match, so
+/// this function and [`parse_certificate`] share one definition of what `c`
+/// means and cannot drift.
+///
+/// # Backward compatibility
+///
+/// Pre-fix BEAM certificates carried `c: ["only-one"]`. That is an array and
+/// still certifies its member, so nothing issued by an older BEAM stops
+/// verifying.
+///
+/// # Fail-closed
+///
+/// An absent `c`, or one that is a number, an object, a nested array, or an
+/// array holding a non-string, certifies **nobody**. Gun's own test would throw
+/// on such a shape; BEAM denies it instead, which is the reading that cannot be
+/// turned into an authorisation.
 pub fn is_certified(payload: &JsonValue, pubkey: &str) -> bool {
-    payload
-        .get("c")
-        .and_then(|c| c.as_array())
-        .map(|arr| arr.iter().any(|v| v.as_str() == Some(pubkey)))
+    Certificants::from_json(payload.get("c"))
+        .map(|c| c.certifies(pubkey))
         .unwrap_or(false)
 }
 
@@ -230,6 +252,42 @@ pub enum Certificants {
 }
 
 impl Certificants {
+    /// Parse the `c` claim from a certificate payload.
+    ///
+    /// This is the ONE place that knows what shapes `c` may take, so
+    /// [`parse_certificate`] and [`is_certified`] cannot drift apart. Gun emits
+    /// a bare string for a single certificant and an array for several
+    /// (`gun/sea/certify.js:16-33`), so both occur on the wire and both must be
+    /// accepted.
+    ///
+    /// # Backward compatibility
+    ///
+    /// BEAM-issued certificates written before the wire-form fix always carried
+    /// an array, even for a single certificant. Those still parse: an array is
+    /// an array regardless of its length, and [`Certificants::certifies`]
+    /// matches a member either way. Nothing written by an older BEAM becomes
+    /// unverifiable.
+    ///
+    /// # Errors
+    ///
+    /// [`CertError::Malformed`] when `c` is absent, is neither a string nor an
+    /// array, or holds a non-string entry. A certificate with no usable
+    /// certificants authorises nothing, and reading an unparseable `c` as
+    /// "everyone" would be the permissive reading.
+    pub fn from_json(c: Option<&JsonValue>) -> Result<Certificants, CertError> {
+        match c {
+            Some(JsonValue::String(s)) => Ok(Certificants::One(s.clone())),
+            Some(JsonValue::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(item.as_str().ok_or(CertError::Malformed)?.to_string());
+                }
+                Ok(Certificants::Many(out))
+            }
+            _ => Err(CertError::Malformed),
+        }
+    }
+
     /// Does this certificate authorise `putter`?
     ///
     /// A certificant is either the putter's exact pubkey or the literal `"*"`.
@@ -272,17 +330,7 @@ pub struct Certificate {
 /// anything, and treating a missing `c` as "everyone" would be the
 /// permissive reading.
 pub fn parse_certificate(payload: &JsonValue) -> Result<Certificate, CertError> {
-    let certificants = match payload.get("c") {
-        Some(JsonValue::String(s)) => Certificants::One(s.clone()),
-        Some(JsonValue::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(item.as_str().ok_or(CertError::Malformed)?.to_string());
-            }
-            Certificants::Many(out)
-        }
-        _ => return Err(CertError::Malformed),
-    };
+    let certificants = Certificants::from_json(payload.get("c"))?;
 
     // `e` absent or non-numeric means "no expiry" — gun's `u !== data.e` test.
     let expiry = payload.get("e").and_then(|e| e.as_f64());
@@ -872,6 +920,151 @@ mod tests {
             verify_certificate_raw(m, &bad, &owner.pub_key).is_err(),
             "a corrupted signature must not verify"
         );
+    }
+
+    /// ⭐ THE CONSUMPTION DEFECT: every shape gun can emit is accepted.
+    #[test]
+    fn cert_consume_accepts_every_gun_shape() {
+        // 1. bare string equal to the pubkey (gun's single-certificant form)
+        assert!(
+            is_certified(&json!({"c": "alice"}), "alice"),
+            "a bare string must certify its owner"
+        );
+        assert!(
+            !is_certified(&json!({"c": "alice"}), "bob"),
+            "a bare string must not certify anyone else"
+        );
+
+        // 2. the bare wildcard
+        assert!(
+            is_certified(&json!({"c": "*"}), "anyone"),
+            "the bare '*' must certify everyone"
+        );
+
+        // 3. an array containing the pubkey (also pre-fix BEAM's own form)
+        assert!(
+            is_certified(&json!({"c": ["alice"]}), "alice"),
+            "an array member must certify -- this is the BACKWARD-COMPAT shape"
+        );
+
+        // 4. an array containing the wildcard
+        assert!(
+            is_certified(&json!({"c": ["*"]}), "anyone"),
+            "an array holding '*' must certify everyone"
+        );
+        assert!(
+            is_certified(&json!({"c": ["alice", "*"]}), "anyone"),
+            "'*' anywhere in an array certifies everyone"
+        );
+
+        // 5. absent / wrong-type pubkey still rejected
+        assert!(
+            !is_certified(&json!({"c": ["alice", "bob"]}), "carol"),
+            "an unlisted key is not certified"
+        );
+        assert!(!is_certified(&json!({}), "anyone"), "no c -> nobody");
+    }
+
+    /// Regression: a pre-change ARRAY-formed certificate still verifies.
+    ///
+    /// Certificates issued by an older BEAM carry `c: ["only-one"]`. That must
+    /// keep working, or this fix would invalidate every cert already on disk.
+    #[tokio::test]
+    async fn cert_consume_backward_compatible_with_array_issued_certs() {
+        let authority = generate_pair().await.unwrap();
+        let alice = generate_pair().await.unwrap();
+
+        // Sign the OLD wire form by hand -- the array Gun cannot read but BEAM
+        // used to always emit.
+        let old_form = format!(r#"{{"c":["{}"],"w":"shared/"}}"#, alice.pub_key);
+        let s = gun_sign_standard(&old_form, &authority);
+
+        let payload = verify_certificate_raw(&old_form, &s, &authority.pub_key)
+            .expect("a pre-change array-formed certificate must still verify");
+        assert!(
+            is_certified(&payload, &alice.pub_key),
+            "a legacy array-formed cert must still certify its member"
+        );
+    }
+
+    /// Adversarial: malformed `c` values certify nobody and never panic.
+    #[test]
+    fn cert_consume_malformed_c_certifies_nobody() {
+        for bad in [
+            json!({"c": null}),
+            json!({"c": 42}),
+            json!({"c": 3.5}),
+            json!({"c": {}}),
+            json!({"c": {"pub": "alice"}}),
+            json!({"c": [42]}),
+            json!({"c": [null]}),
+            json!({"c": [["nested"]]}),
+            json!({"c": true}),
+        ] {
+            let label = bad.to_string();
+            assert!(
+                !is_certified(&bad, "alice"),
+                "malformed c must certify nobody: {label}"
+            );
+            // And the parser must reject it rather than invent certificants.
+            assert!(
+                parse_certificate(&bad).is_err(),
+                "parse_certificate must reject malformed c: {label}"
+            );
+        }
+    }
+
+    /// An EMPTY array is VALID and certifies nobody.
+    ///
+    /// This is a deliberate distinction from the malformed cases above: the
+    /// shape is well-formed (`Certificants::Many(vec![])`, whose doc comment
+    /// records "empty permitted (certifies nobody)"), so it must PARSE without
+    /// error and simply deny everyone. Treating it as malformed would conflate
+    /// "this certificate authorises none" with "this certificate is garbage",
+    /// and only the second is a reason to distrust the message.
+    #[test]
+    fn cert_consume_empty_array_parses_but_denies_everyone() {
+        let payload = json!({"c": [], "w": {"*": "shared/"}});
+        assert!(
+            parse_certificate(&payload).is_ok(),
+            "an empty array is well-formed and must parse"
+        );
+        assert!(
+            !is_certified(&payload, "alice"),
+            "an empty array must certify nobody"
+        );
+        assert!(
+            !is_certified(&payload, "*"),
+            "even the literal '*' is not certified by an empty list"
+        );
+    }
+
+    /// The two entry points agree on every shape -- the whole point of routing
+    /// both through `Certificants::from_json`.
+    #[test]
+    fn cert_parse_and_is_certified_agree_on_shape() {
+        let shapes = [
+            (json!({"c": "alice", "w": {"*": "shared/"}}), true, false),
+            (json!({"c": "*", "w": {"*": "shared/"}}), true, false),
+            (json!({"c": ["alice"], "w": {"*": "shared/"}}), true, false),
+            (json!({"c": ["bob"], "w": {"*": "shared/"}}), false, false),
+            (json!({"c": [], "w": {"*": "shared/"}}), false, false),
+            (json!({"c": 42, "w": {"*": "shared/"}}), false, true),
+            (json!({"w": {"*": "shared/"}}), false, true),
+        ];
+        for (payload, expect_certifies, expect_parse_err) in shapes {
+            let label = payload.to_string();
+            assert_eq!(
+                is_certified(&payload, "alice"),
+                expect_certifies,
+                "is_certified disagreed for {label}"
+            );
+            assert_eq!(
+                parse_certificate(&payload).is_err(),
+                expect_parse_err,
+                "parse_certificate disagreed for {label}"
+            );
+        }
     }
 
     /// The certificate is NOT covered by the put's own signature: `+` and `*`
