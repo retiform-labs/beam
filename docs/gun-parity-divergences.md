@@ -832,3 +832,72 @@ The only `Ok` consumption in the loop is `Ok(_) => continue` at `:1249`, which c
 
 ⚠️ **A doc comment at `:2686` predicts this exact future defect** — *"It would fail if the skip ever became conditional on the current child while still `return`ing — e.g. someone adding `if child_key == "pub" { return Ok(()) }` in this loop."* **The prediction is now backed by a measurement that zero such returns exist**, rather than by a comment asserting it.
 
+### §8.17 ⚠️ THE NEW-FORMAT `{m,s}` SIGNATURE BINDS THE PAYLOAD ONLY — **OPEN, MEASURED 2026-11-28**
+
+**Status: OPEN. Not fixed. Three tests in `tests/adversarial_shard_probe.rs` assert the secure
+expectation and FAIL — they are `#[ignore]`d and they are the register, not a target.**
+
+**The defect.** BEAM verifies the new-format arm at `src/message.rs:1142` with:
+
+```rust
+if signature_obj.contains_key("m") && signature_obj.contains_key("s") {
+    match crate::sea::verify_sync(&json, verify_key) {   // `json` is the attacker-supplied {m,s}
+        Ok(_) => continue,
+```
+
+`verify_sync` reads `m` and `s` and verifies the signature over **`m`** — which, on the
+new-format path, is the payload text alone. **Soul, child key and state are NOT in it.**
+
+**What Gun does, and this is the whole divergence.** `SEA.opt.pack`
+(`sea/index.js:220-228`, read not executed) **rebuilds** the signed object from the frame:
+
+```js
+cb({m: {'#':s||d['#'], '.':k||d['.'], ':':(meta||'')[':'], '>':d['>']||Gun.state.is(n, k)}, s: sig});
+```
+
+`SEA.verify(packed, raw['*'] || pub, …)` then verifies **that** object. **In Gun the signature
+covers soul, child key and state; in BEAM it covers the payload only.** Gun cannot be made to
+accept BEAM's transplant for this reason; BEAM accepts frames Gun would reject.
+
+**Measured consequence (`c1b`, `c10`, `c13`).** Any owner-signed `{m,s}` blob an attacker has
+SEEN can be re-planted as a child value at:
+
+- **a different child key** (`c1b`: legitimate `k` → attacker's `victimkey`), and
+- **any soul under the same owner**, including `~<owner>/grant/pathA/…` → `…/pathB/…` → the
+  root (`c13`), and
+- **with any state**, e.g. `9e15`, which wins last-write-wins **permanently**
+  (`lww::resolve_values` → `Replace` on `Greater`).
+
+**Reachability is not theoretical.** A grant ciphertext is exactly such a blob
+(`sign_value(&enc, pair)` at `src/sea/user.rs:460/475/520/571`), and so is every certificate —
+it travels in plaintext inside `+` on every delegated write. `c10` re-plants a captured cert as
+a child value and it is **ACCEPTED**.
+
+**⚠️ What is NOT possible, measured — do not overstate this.** `c14` shows a blob signed by
+owner A is **REJECTED** in owner B's graph. The verify key genuinely is the graph owner.
+**This is a binding gap inside one owner's own graph, never a forgery of another owner's data.**
+It lets an attacker who has seen one signed blob choose *where inside the victim's own graph*
+that blob's content appears, and at what state. Severity is bounded by that, and the bound is
+what keeps this from being a full impersonation break.
+
+**Why fifteen adversarial shapes could not see it.** `adversarial_value_shapes_never_reach_the_signed_graph`
+covers new-format *shapes* (A6/A7/A10/A11) — but **every one carries an invalid or absent
+signature** (`s:"y"`, `s:123`, no `s`). Those reject on *verification*. **A VALID signature over
+the WRONG CLAIMS was never tested.** The same lesson as §8.13, one level up: an enumeration is
+not a closure, and a shape census is not a semantics census.
+
+**The honest statement of the fix, which is NOT done here.** The new-format arm must verify a
+signature over the Gun `pack` shape — i.e. reconstruct `{#soul, .key, :data, >state}` from the
+frame and verify that — or the new-format arm must be refused on the ingest path entirely.
+**That is a protocol change, not a guard**, and it changes what `sign_value` produces. It is
+named as the ruled next step, not attempted in a documentation lap.
+
+**Pinned (all `#[ignore]`d, all RED, all correct to be red):**
+`c1b_new_format_state_and_key_transplant` · `c10_owner_signed_cert_blob_replanted_as_child_value` ·
+`c13_soul_is_unbound_too` · `c6_hash_soul`.
+
+**Also measured, lower severity, same lap:** a soul of exactly `#` is accepted at
+`allow_public_space=false` (`c6`), because `node_id == "#"` reaches an empty match arm at
+`src/message.rs:1380` and is therefore classified neither signed nor public. Gun routes **any**
+soul containing `#` to `check.hash`, which requires the value to hash-match the key. Undocumented
+in BEAM; reported, not fixed.

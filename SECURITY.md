@@ -110,6 +110,28 @@ against the next.
   a genuine envelope is still accepted — otherwise a reject-every-string patch
   would pass every test in the set.
 
+**⚠️ AND ONE MORE IS STILL OPEN — the fifth bypass, and it is NOT fixed.**
+`docs/gun-parity-divergences.md` §8.17. BEAM's **new-format** `{m,s}` arm
+verifies a signature over the payload only. Gun's `SEA.opt.pack` *rebuilds*
+`{m:{'#':soul,'.':key,':':data,'>':state}, s}` from the frame, so Gun's signed
+bytes bind soul, child key AND state; BEAM's bind none of the three.
+**Measured consequence:** any owner-signed `{m,s}` blob an attacker has SEEN — a
+grant ciphertext, or a certificate travelling in `+` — can be re-planted as a
+child value at any child key, in any soul under the same owner, with any state
+(`9e15` wins last-write-wins permanently), and it is ACCEPTED.
+**Bounded, and the bound matters:** cross-owner transplant is REJECTED
+(measured), so this is a binding gap *inside one owner's own graph*, never a
+forgery of another owner's data. **Upgrading does not fix it.** It needs a
+protocol change — verify the Gun `pack` shape, or refuse the new-format arm on
+ingest — not a guard.
+
+⚠️ **The pattern worth carrying, now at four firings:** each of these bypasses
+was invisible to the tests written for the previous one, because the tests
+enumerated *shapes* the author had thought of. The fourth hid behind six
+measured-closed shapes; the fifth hid behind fifteen *shapes carrying invalid
+signatures*. **A valid signature over the wrong claims is a different question
+from an invalid signature, and only asking the first question finds it.**
+
 Six defects are listed below. The first three were found by measuring against a
 real Gun.js peer rather than by reading its source; the two newest (above) were
 found by attacking the verification path directly. Four of the six were
