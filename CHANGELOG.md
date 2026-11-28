@@ -175,6 +175,58 @@ envelope and the certificate are simultaneously present:
   including a **public-space control** (`metadata_less_public_write_is_still_accepted`)
   so a blanket rejection cannot pass in their place.
 
+#### Security — FIXED: the new-format `{m,s}` signature never bound soul, key or state
+
+The fifth shape in the same bypass class, and the first one found by **attacking**
+the verifier rather than reviewing it — a recon shard was briefed to find a sixth
+bypass or establish with evidence that it could not, and produced this in 22
+minutes. The fifteen existing adversarial shapes could not see it because every
+one of them carried an **invalid or absent** signature, and those reject on
+*verification*. **A valid signature over the wrong claims was never tried. A
+shape census is not a semantics census.**
+
+- **The defect.** The `{m,s}` arm verified a signature over `m` — the payload
+  alone. Soul, child key and `>` state live in the put frame, **outside the
+  signed bytes**. An owner-signed blob that an attacker had SEEN could therefore
+  be re-planted at a different child key, in any soul under the same owner, at
+  any state. `9e15` wins last-write-wins permanently
+  (`lww::resolve_values` → `Replace` on `Greater`).
+- **MEASURED as accepted** before the fix: a cert blob re-planted as a child
+  value, and the same blob into `grant/pathA`, `grant/pathB` and root.
+- **The fix is a REFUSAL, and that is not laziness.** A signature that does not
+  commit to the location cannot be made to commit to it — there is no
+  after-the-fact binding available. The old-format `{: ,~}` envelope signs
+  `{#,.,:,>}` and is the only shape on this stack whose signature covers where
+  the value is going, so signed space now refuses `{m,s}` and names that
+  envelope in the error.
+- **Measured cost: none.** `wire_live` (BEAM↔Gun) 8/8, cross-impl parity 17/17,
+  cross-backend mesh — all green. Nothing legitimate was writing new-format into
+  signed space; only the hole was.
+- **⚠️ And it is not a Gun compatibility break — measured, not assumed.** Gun's
+  own new-format path also binds the payload only: its `pack()` returns the frame
+  untouched because the rebuild is guarded at `sea/index.js:223` by a `~` check
+  that `{m,s}` fails. For BEAM's actual blob shape (`m` = JSON text of an object)
+  Gun **rejects outright** anyway — `fall_verify` hashes
+  `TextEncoder().encode(S.parse(m))` and an object coerces to
+  `"[object Object]"`. So BEAM refusing these loses no Gun interop it had.
+- **⚠️ This corrected a false claim of my own.** The first write-up of §8.17
+  asserted Gun's behaviour **from reading its source** and was wrong — the guard
+  defeating it sits three lines above the branch quoted. Executing a live Gun
+  peer falsified it in one probe. **A quoted code block is not an execution.**
+- **Falsified after the commit**: reverting the refusal to `continue` in a
+  worktree fails exactly `c1b`, `c10` and `c13`, and every green stays green for
+  a nameable reason (`c0`/`c1a` are old-format, `c12` fails on the object-leaf
+  rule, `c14` is the cross-owner control).
+- **Tests:** `c10` and `c13` were the bypass register and now PASS, un-ignored as
+  regression guards. `c1b`'s old premise ("legit accepted, transplant rejected")
+  no longer describes the system, so it now asserts the property that IS true —
+  new-format is refused at **any** key, so the legitimate case cannot be less
+  rejected than the transplant. ⚠️ `c6` (a soul of exactly `#`) is a **separate**
+  classification defect, still open, deliberately not conflated with this.
+- ⚠️ **The stronger fix is still owed:** `sign_value` must sign the LOCATION too
+  (old-format shape, as `cert_put` already does) across 4 production call sites.
+  The refusal stops the acceptance meanwhile and is not a substitute for it.
+
 #### Security — FIXED: a string encoding an object was accepted into signed space
 
 The fourth shape in the same bypass class, found the same day, one value over.
