@@ -49,16 +49,12 @@ pub async fn certify(
     super::sign::sign(&cert, authority).await
 }
 
-/// Verify a signed certificate against an authority's public key.
+/// Enforce a certificate's optional `e` (expiry) claim.
 ///
-/// Checks signature validity and expiry (if present).
-/// Returns the verified certificate payload.
-pub fn verify_certificate(
-    signed_cert: &JsonValue,
-    authority_pubkey: &str,
-) -> Result<JsonValue, SeaError> {
-    let payload = super::verify::verify_sync(signed_cert, authority_pubkey)?;
-
+/// Shared by [`verify_certificate`] and [`verify_certificate_raw`] so the two
+/// entry points cannot drift. An absent or non-numeric `e` means "no expiry";
+/// a numeric `e` earlier than now is a verification failure.
+fn check_expiry(payload: &JsonValue) -> Result<(), SeaError> {
     if let Some(expiry) = payload.get("e").and_then(|e| e.as_f64()) {
         let now = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
@@ -68,7 +64,71 @@ pub fn verify_certificate(
             return Err(SeaError::VerificationFailed);
         }
     }
+    Ok(())
+}
 
+/// Verify a signed certificate from an already-parsed envelope.
+///
+/// ⚠️ **This is the LOSSY path.** `SEA.certify` puts the certificate *object*
+/// in `m`, and `gun/sea/certify.js` signs that object's own text. Once the
+/// envelope has been parsed into a [`JsonValue`], those bytes are gone:
+/// `serde_json` has no `preserve_order`, so re-serialising emits keys
+/// alphabetically (`{c,e,r,rb,w,wb}`) where Gun wrote them in insertion order
+/// (`{c,e,r,w,rb,wb}`). A shallow `{c,w}` certificate happens to sort into the
+/// same order and therefore verifies either way, which hides the defect; a
+/// certificate carrying two or more of `r`/`w`/`rb`/`wb` is **rejected**.
+///
+/// Kept for backward compatibility with callers that only ever hold values this
+/// crate produced, and with certificates written to disk before the raw path
+/// existed.
+///
+/// **Use [`verify_certificate_raw`] for anything received from a peer** — it
+/// verifies the exact bytes and is faithful for every certificate shape.
+///
+/// # Errors
+///
+/// As [`super::verify::verify_sync`], plus [`SeaError::VerificationFailed`]
+/// when the certificate's `e` claim is in the past.
+pub fn verify_certificate(
+    signed_cert: &JsonValue,
+    authority_pubkey: &str,
+) -> Result<JsonValue, SeaError> {
+    let payload = super::verify::verify_sync(signed_cert, authority_pubkey)?;
+    check_expiry(&payload)?;
+    Ok(payload)
+}
+
+/// Verify a signed certificate over the **exact bytes** of its `m`.
+///
+/// This is the faithful certificate verifier. `gun/sea/certify.js` signs the
+/// serialised certificate object, so the only safe thing to verify is the
+/// literal `m` text the authority produced — key order and all. Hand it the
+/// text you received, never a re-serialisation of it.
+///
+/// # Arguments
+///
+/// * `cert_m_json` — the literal text of the envelope's `m`, i.e. the
+///   certificate object exactly as transmitted
+///   (`{"c":[...],"e":...,"r":...,"w":...,"rb":...,"wb":...}`).
+/// * `cert_s_b64` — the envelope's `s`, in standard padded base64 (Gun.js) or
+///   base64url-no-pad (legacy BEAM).
+/// * `authority_pub` — the authority's public key, `"x.y"` base64url.
+///
+/// # Returns
+///
+/// The verified certificate payload, with the `e` claim already enforced.
+///
+/// # Errors
+///
+/// As [`super::verify::verify_sync_raw`], plus [`SeaError::VerificationFailed`]
+/// when the certificate's `e` claim is in the past.
+pub fn verify_certificate_raw(
+    cert_m_json: &str,
+    cert_s_b64: &str,
+    authority_pub: &str,
+) -> Result<JsonValue, SeaError> {
+    let payload = super::verify::verify_sync_raw(cert_m_json, cert_s_b64, authority_pub)?;
+    check_expiry(&payload)?;
     Ok(payload)
 }
 
@@ -164,4 +224,102 @@ mod tests {
         let payload = json!({"c": []});
         assert!(!is_certified(&payload, "anykey"));
     }
+    // ── B6: byte-exact certificate verification ───────────────────────────
+
+    /// Independently sign literal text the way Gun.js does: hash once, then let
+    /// `p256`'s ES256 implementation hash the digest again — `SHA256(SHA256(t))`.
+    /// Encoded as **standard padded base64**, which is what `gun/sea/sign.js`
+    /// emits (`Buffer.from(sig,'binary').toString(opt.encode || 'base64')`).
+    fn gun_sign_standard(text: &str, pair: &crate::sea::KeyPair) -> String {
+        use base64::prelude::*;
+        use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+        use sha2::{Digest, Sha256};
+
+        let priv_bytes = BASE64_URL_SAFE_NO_PAD.decode(&pair.priv_key).unwrap();
+        let priv_array: [u8; 32] = priv_bytes.try_into().unwrap();
+        let signing_key = SigningKey::from_bytes(&priv_array.into()).unwrap();
+        let digest = Sha256::digest(text.as_bytes());
+        let sig: Signature = signing_key.sign(&digest);
+        BASE64_STANDARD.encode(sig.to_bytes())
+    }
+
+    /// The full block-shaped certificate `SEA.certify` produces, in Gun's
+    /// **insertion order** `{c,e,r,w,rb,wb}`. Order is load-bearing: it is not
+    /// alphabetical (`rb` sorts before `w`), so any re-serialisation breaks the
+    /// signature — which is exactly what these tests need to be able to detect.
+    const BLOCK_CERT_M: &str =
+        r#"{"c":["certificantpub"],"e":99999999999999,"r":".*","w":"skills/","rb":"","wb":""}"#;
+
+    /// Regression 11a — a certificate-shaped object `m` verifies over its exact
+    /// bytes through the raw entry point.
+    #[tokio::test]
+    async fn verify_certificate_raw_accepts_block_shaped_certificate() {
+        let authority = generate_pair().await.unwrap();
+        let s = gun_sign_standard(BLOCK_CERT_M, &authority);
+
+        let payload = verify_certificate_raw(BLOCK_CERT_M, &s, &authority.pub_key)
+            .expect("a block-shaped certificate must verify over its exact bytes");
+
+        assert!(is_certified(&payload, "certificantpub"));
+        assert_eq!(payload["w"].as_str(), Some("skills/"));
+        assert_eq!(payload["rb"].as_str(), Some(""));
+    }
+
+    /// Regression 11b — an expired certificate is rejected through the `_raw`
+    /// path. This proves the shared `check_expiry` is actually reached from
+    /// `verify_certificate_raw` and was not quietly left behind on the parsed
+    /// path only.
+    #[tokio::test]
+    async fn verify_certificate_raw_rejects_expired_certificate() {
+        let authority = generate_pair().await.unwrap();
+
+        // `e` = 1000ms after the epoch — 1970.
+        let expired = r#"{"c":["certificantpub"],"e":1000,"r":".*","w":"skills/","rb":"","wb":""}"#;
+        let s_expired = gun_sign_standard(expired, &authority);
+        assert!(
+            verify_certificate_raw(expired, &s_expired, &authority.pub_key).is_err(),
+            "an expired certificate must be rejected through the raw path"
+        );
+
+        // CONTROL ARM — same shape, far-future `e`, fresh signature. Green here
+        // proves the red above is expiry and not a malformed fixture.
+        let s_ok = gun_sign_standard(BLOCK_CERT_M, &authority);
+        assert!(
+            verify_certificate_raw(BLOCK_CERT_M, &s_ok, &authority.pub_key).is_ok(),
+            "the control certificate must verify — otherwise the red is meaningless"
+        );
+
+        // And the parsed path must agree, so the shared fn cannot drift apart.
+        let parsed = json!({"m": BLOCK_CERT_M, "s": s_expired});
+        assert!(
+            verify_certificate(&parsed, &authority.pub_key).is_err(),
+            "the parsed path must reject expiry identically"
+        );
+    }
+
+    /// Adversarial 11c — the B3 guard on the CERTIFICATE path: the same
+    /// certificate re-serialised alphabetically (`rb` before `w`) must NOT
+    /// verify, because the signature covers bytes rather than semantics.
+    #[tokio::test]
+    async fn verify_certificate_raw_rejects_alphabetical_reserialisation() {
+        let authority = generate_pair().await.unwrap();
+        let s = gun_sign_standard(BLOCK_CERT_M, &authority);
+
+        assert!(
+            verify_certificate_raw(BLOCK_CERT_M, &s, &authority.pub_key).is_ok(),
+            "Gun's insertion order must verify"
+        );
+
+        // Alphabetical: c, e, r, rb, w, wb — what `serde_json` emits for this
+        // value, and what the lossy path rebuilds whenever it must serialise.
+        let alphabetical =
+            r#"{"c":["certificantpub"],"e":99999999999999,"r":".*","rb":"","w":"skills/","wb":""}"#;
+        assert_ne!(BLOCK_CERT_M, alphabetical, "the two orders must differ");
+
+        assert!(
+            verify_certificate_raw(alphabetical, &s, &authority.pub_key).is_err(),
+            "an alphabetically re-serialised certificate must NOT verify"
+        );
+    }
+
 }
