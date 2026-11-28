@@ -384,6 +384,94 @@ pub fn parse_certificate(payload: &JsonValue) -> Result<Certificate, CertError> 
     })
 }
 
+/// ⚠️ THE `wb` DIVERGENCE, PINNED AS DATA IN BOTH DIRECTIONS.
+///
+/// **Gun enforces `wb` (write-block) and BEAM does not.** `sea/index.js:112-118`
+/// reads a store path and denies with `"Certificant ${certificant} blocked."`
+/// when the value is truthy. It is the ONLY store read in Gun's check path, and
+/// Gun marks it `// TODO: INTENT TO DEPRECATE.` (at `:115`).
+///
+/// **BEAM's ruling D7 forbids implementing it:** the ACL must be decidable from
+/// the signed envelope alone — no network, no store read, no clock beyond the
+/// put's own `>`. A peer-local store read makes the verdict non-deterministic
+/// across peers, which is exactly what D7 exists to prevent. So this is a
+/// deliberate PERMISSIVE divergence, not an oversight.
+///
+/// **The asymmetry worth pinning is sharper than "unimplemented":** BEAM's
+/// `certify()` COPIES `wb` into the signed payload (`:79`), so a BEAM-issued
+/// certificate carries a signed block-list that BEAM itself then ignores on the
+/// read side (`parse_certificate` reads only `c`/`e`/`w`). A peer that trusted
+/// the signed bytes would honour a restriction the issuer's own verifier drops.
+#[cfg(test)]
+mod wb_divergence {
+    use super::*;
+
+    /// `certify()` signs `wb` — so the field IS in the signed bytes, and any
+    /// peer reading them sees a real restriction.
+    #[tokio::test]
+    async fn certify_signs_the_wb_field() {
+        let authority = crate::sea::generate_pair().await.unwrap();
+        let subject = crate::sea::generate_pair().await.unwrap();
+        let policies = serde_json::json!({
+            "w": "*",
+            "wb": "~blocklist",
+        });
+
+        let signed = certify(&authority, &[subject.pub_key.clone()], Some(&policies))
+            .await
+            .unwrap();
+
+        let envelope = signed.as_object().expect("signed envelope is an object");
+        let m: serde_json::Value =
+            serde_json::from_str(envelope["m"].as_str().expect("m is a string")).unwrap();
+        assert_eq!(
+            m["wb"], "~blocklist",
+            "certify() must copy `wb` into the signed payload — if this fails, \
+             the writer changed and the divergence narrowed (good news: update \
+             this test and §8.14's sibling note)"
+        );
+        assert_eq!(m["w"], "*", "sanity: `w` is copied too");
+    }
+
+    /// `parse_certificate` DISCARDS `wb` — so the verifier never sees it.
+    /// This is the other half of the asymmetry and it must stay pinned, because
+    /// "we sign it and ignore it" is only safe while everyone knows it.
+    #[test]
+    fn parse_certificate_discards_the_wb_field() {
+        let payload = serde_json::json!({
+            "c": "somepub",
+            "w": "*",
+            "wb": "~blocklist",
+            "e": 2000.0,
+        });
+        let cert = parse_certificate(&payload).expect("parses");
+        // The struct has exactly these three fields; there is no `wb` to read.
+        assert!(cert.expiry.is_some(), "e was parsed");
+        assert!(cert.write.is_some(), "w was parsed");
+        // The absence of a wb field is a TYPE property, asserted by
+        // construction: `Certificate { certificants, expiry, write }`.
+        // Documented here so the next reader does not go looking for it.
+    }
+
+    /// A cert carrying ONLY `wb` and no `w` is rejected by BEAM — but for the
+    /// WRONG reason (`MissingWritePolicy`, not "blocked"). Gun also requires
+    /// `data.w` before it reaches `wb` (`sea/index.js:102`), so both refuse;
+    /// the mechanisms differ and neither refuses because of the block.
+    #[test]
+    fn wb_only_cert_is_rejected_for_the_missing_write_policy_not_the_block() {
+        let payload = serde_json::json!({ "c": "somepub", "wb": "~blocklist" });
+        let cert = parse_certificate(&payload).expect("parses");
+        let err = check_cert(&cert, "somepub", "", "k", 1000.0)
+            .expect_err("a cert with no `w` cannot authorise anything");
+        assert_eq!(
+            err,
+            CertError::MissingWritePolicy,
+            "rejected for the missing write policy, NOT because of `wb` — \
+             BEAM never evaluates `wb` at all"
+        );
+    }
+}
+
 /// Check a certificate's CLAIMS against a specific write.
 ///
 /// This function does not verify the certificate's signature — that is
