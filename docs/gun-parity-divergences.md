@@ -27,6 +27,7 @@ This file is the register. If you are about to make BEAM match Gun somewhere lis
 > **⚠️ CORRECTION LOG.** An earlier revision of this document said the enforcement layer was *"NOT BUILT"* and that §4–§7 were intent only. That was true at `886a22e`, false at `61231a2`, and false again at `a89680f`. **Every claim below was re-verified against the tree at `a89680f`.** The revision is left visible rather than silently rewritten, because a document whose subject is *"don't let a stale claim stand"* should not itself hide one.
 >
 > **Two further claims of mine were wrong, corrected in place:** the T2 blueprint's ruling R1 (`String.match("", {'<':'c'})` is `false`) is contradicted by measurement and by the landed code — see §5.4; and the brief's assertion that *"the new `check_cert` adopts put-state expiry"* was false when written (the function did not exist) and is true now.
+
 ---
 
 ## §2 The calibration law
