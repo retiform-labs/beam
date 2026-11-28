@@ -931,11 +931,25 @@ impl Message {
         // The skip is now per-child (`continue` below), so each sibling is
         // evaluated on its own.
         //
-        // ⚠️ POLICY GAP, REPORTED AND NOT IMPLEMENTED: BEAM accepts ANY value
-        // in a `~@` soul, while gun rejects one that is not a self-link
-        // ("Alias not same!", measured both for `check.alias` and
-        // `check.pubs`). Closing that is a behaviour change with its own
-        // fixture churn, deliberately left to its own commit.
+        // ⚠️ POLICY GAP, REPORTED AND NOT IMPLEMENTED: BEAM accepts ANY
+        // **VALUE** in a `~@` soul once `_`/`>` is present, while gun rejects
+        // one that is not the self-link `{'#': '~<pub>'}` ("Alias not same!",
+        // measured for both `check.alias` and `check.pubs`).
+        //
+        // Read the axis carefully, because two statements about `~@` in this
+        // file look contradictory and are not:
+        //   • the METADATA gate ABOVE applies to every soul including `~@`,
+        //     so a `~@` frame with no `_`/`>` IS rejected (pinned by
+        //     `alias_soul_without_metadata_is_rejected`);
+        //   • the VALUE is unchecked here because the `continue` below skips
+        //     signature verification for this family (pinned by
+        //     `alias_soul_accepts_a_non_self_link_value`).
+        // Two different axes: presence of metadata vs shape of the value.
+        //
+        // Closing the value gate alone would break BEAM-to-BEAM alias relay,
+        // because BEAM writes a JSON text blob rather than a link
+        // (`user.rs:52-56`). Writer, reader and gate move together — see
+        // `docs/gun-parity-divergences.md` §8.14.
         let owner_key: Option<String> = match soul_space(node_id) {
             SoulSpace::Signed(pk) => Some(pk),
             SoulSpace::AliasRegistry | SoulSpace::PublicKeyList => None,
@@ -2784,6 +2798,56 @@ mod tests {
                  (allow_public_space={aps})"
             );
         }
+    }
+
+    /// The alias registry still requires `_`/`>`. The metadata gate runs
+    /// BEFORE `owner_key` is derived, so it applies to `~@` souls even though
+    /// their children are then skipped by signature verification.
+    ///
+    /// This is the half of the alias story that IS closed. It exists because
+    /// two statements in this file looked contradictory — a "POLICY GAP" note
+    /// saying `~@` accepts anything, and the metadata gate above it — and they
+    /// are in fact about different axes. Pinning both makes that legible
+    /// instead of leaving the next reader to guess.
+    #[test]
+    fn alias_soul_without_metadata_is_rejected() {
+        let msg = r##"{"put": {"~@bob": {"~abc.def": "whatever"}}, "#": "aliasp01"}"##;
+        let err = Message::try_from(msg, Addr::noop(), false)
+            .expect_err("an alias-soul frame with no `_`/`>` must be rejected");
+        let text = format!("{:?}", err);
+        assert!(
+            text.contains("missing") && text.contains("metadata"),
+            "rejected for the metadata reason, not incidentally: {text}"
+        );
+    }
+
+    /// ⚠️ THE OPEN HALF, PINNED AS A DECISION RATHER THAN AN ACCIDENT.
+    ///
+    /// BEAM accepts ANY value in a `~@` soul once `_`/`>` is present, while Gun
+    /// rejects anything that is not the self-link `{'#': '~<pub>'}`
+    /// (`sea/index.js:83-87`, `"Alias not same!"`).
+    ///
+    /// This is MORE PERMISSIVE than Gun, deliberately and only for now: closing
+    /// it in the inbound direction alone would make BEAM refuse to relay the
+    /// alias shape it currently WRITES (`src/sea/user.rs:52-56`), breaking
+    /// BEAM-to-BEAM alias relay, which works today. The writer, reader and gate
+    /// must move together, and that needs a signed-put path this tree does not
+    /// have (`Node::put` at `src/node.rs:1039` passes `None` for the signature).
+    ///
+    /// ⚠️ If this test ever fails because the gate was CLOSED, do not delete it
+    /// — invert it and update `docs/gun-parity-divergences.md` §8.14 in the same
+    /// commit. A test that pins a permissive divergence is the only thing that
+    /// stops the divergence being forgotten or silently tightened.
+    #[test]
+    fn alias_soul_accepts_a_non_self_link_value() {
+        let msg = r##"{"put": {"~@bob": {"_": {"#": "~@bob", ">": {"~abc.def": 1000}}, "~abc.def": "notalink"}}, "#": "aliasp02"}"##;
+        let r = Message::try_from(msg, Addr::noop(), false);
+        assert!(
+            r.is_ok(),
+            "BEAM currently accepts a non-self-link alias value (see §8.14). \
+             If this now rejects, the gate was closed — invert this test and \
+             update the register in the same commit."
+        );
     }
 
     /// 🔴 A string whose content parses to an object, carrying NO envelope
