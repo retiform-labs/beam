@@ -70,12 +70,34 @@ ACL prevents an unauthorized write from existing anywhere.
 ## Fixed since 0.19.2 — unreleased; upgrade once a release carrying these lands
 
 **Check whether your version has this by looking for `SoulSpace` in
-`src/message.rs`.** If it is absent, your build has the signed-space bypass
-below.
+`src/message.rs`, and for the rejection of a node carrying no `_`/`>` metadata in
+`verify_sig`.** If `SoulSpace` is absent, your build has the signed-space
+bypass below. If the metadata rejection is absent, your build accepts unsigned
+writes into signed space whenever the frame omits `_`/`>`.
 
-Four defects were found by measuring against a real Gun.js peer rather than
-by reading its source. Two were authentication or availability failures, and
-both are worth understanding even after upgrading:
+⚠️ **The second check is the one people will miss.** It is a single early
+return, it carries no function name of its own, and it was present in every
+build before 2026-11-28 — including builds that had already been upgraded for
+the `SoulSpace` bypass.
+
+- **A frame with no `_`/`>` metadata was accepted into signed space.** An
+  authentication bypass, and the last one on this path. `verify_sig` returned
+  `Ok(())` when a node carried no timestamps, justified by a comment claiming
+  Gun *"tolerates missing metadata in relay messages."* Gun does not: it errors
+  the whole message at `gun.js:335`/`:337` and errors per key at `:350`. Because
+  the function returned Ok, `is_public_space` stayed `false`, the only rejection
+  arm could not fire, and the unsigned child was stored at state `0.0`.
+  **Create-only** — `0.0` cannot overwrite an existing child — but it could
+  forge any child key that did not yet exist. Fixed by rejecting meta-less nodes
+  in every non-public space, plus a per-child sweep for a key absent from `>`.
+  A public-space control test pins the other direction, so a blanket rejection
+  cannot pass in its place.
+
+Five defects are listed below. The first three were found by measuring against
+a real Gun.js peer rather than by reading its source; the newest one (above)
+was found by attacking the verification path directly. Three of the five were
+authentication or availability failures, and all are worth understanding even
+after upgrading:
 
 - **Signed-space detection used the wrong rule, which was an authentication
   bypass.** Gun decides a soul is signed space by `s.split('~')[1]` — *any*
@@ -115,9 +137,13 @@ rather than an oversight.
 - **`~@` alias records are validated by Gun and not by BEAM.** Gun requires
   an alias's value to be a self-link and rejects otherwise (`Alias not
   same!`). BEAM accepts any value there, so it is strictly more permissive.
-- **An unsigned `pub` child passes in any signed soul.** Gun behaves the
-  same, so this is parity rather than a regression — but it is a real
-  unsigned write path into signed space, and it is documented rather than
-  closed.
+- **RESOLVED — was: "an unsigned `pub` child passes in any signed soul."**
+  This entry was stale in *both* directions. Gun does **not** behave the same:
+  its exception requires the soul to be **exactly** `~<pub>`
+  (`sea/index.js:128`, `'pub' === key && '~' + pub === soul`), so a bare `pub`
+  in any other signed soul is rejected with `Unverified data.` And BEAM no
+  longer accepts it either — the exception is gated on the soul shape, and
+  `bare_pub_child_in_non_owner_signed_soul_is_rejected` pins the measured case
+  (`abc~def.ghi/pub = "def.ghi"` → rejected).
 - **No revocation, no key rotation, no global write rejection** — see the
   ceiling above.

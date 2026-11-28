@@ -536,7 +536,7 @@ Gun's receiver runs *the same function* (`gun-js/sea/index.js:174-190`), so the 
 
 Covered as a designed difference in §4.4. Repeated here because it belongs on the *comparison* list too: when reading Gun logs, **the absence of an error is not evidence of acceptance.** A failed cert signature or a missing `w` reaches `gun-js/sea/index.js:126` and returns without `no()` and without `cb`.
 
-### §8.7 `~`-prefix divergence — **BOTH CASES FIXED** (`2db5004`), and it was worse than "unmeasured"
+### §8.7 `~`-prefix divergence — **BOTH CASES FIXED**, and it was worse than "unmeasured"
 
 Both cases came from `SEA.opt.pub` (`gun-js/sea/index.js:206-216`) vs BEAM's key extraction. The defect was recorded as two unmeasured divergences; measurement turned them into **two independent bypasses**, plus a third defect underneath.
 
@@ -544,7 +544,11 @@ Both cases came from `SEA.opt.pub` (`gun-js/sea/index.js:206-216`) vs BEAM's key
 - **Bypass 1:** a content-`~` soul was classified as public space and accepted **unsigned**, where Gun treats it as an owner-graph write.
 - **Bypass 2, and this one is the sharper:** even after correct classification, `verify_sig` `continue`d on a non-string / unparseable / non-object value — so a **plain string put into a genuinely signed `~<realpub>` soul passed, with `allow_public_space = false`.**
 - **Defect 3:** the graph-owner key was `&first_seg[1..]` — "drop the first byte" — so `abc~def.ghi` yielded `bc~def.ghi`. **Every write-certificate comparison downstream compared against a key no peer would ever issue a cert under.**
-- **Fixed `2db5004`:** `SoulSpace` (`src/message.rs:674`) now serves both the gate and the graph-owner key, so classification and key derivation cannot drift; the value-side `continue` became a rejection. Gun's one legitimate exception — the `pub` child whose value is the node's own key — is preserved.
+- **Fixed across TWO commits, and the split matters if anyone goes looking:**
+  - **`dfb4353`** (263+/28−) is where the *classification* landed: it introduces `claimed_pubkey`, `soul_space`, the `SoulSpace` enum, and removes `&first_seg[1..]`. That single commit is Case A, Bypass 1, and Defect 3.
+  - **`2db5004`** (88+/10−) is where the `~@` early return stopped aborting the remaining child keys, and where `owner_key` became `Option`-returning so the per-child loop could `continue` instead of `return`. **Its own message says it "changes nothing today" and "should not be read as closing a live hole" — that is accurate, and citing it for the classification would be wrong.**
+  - ⇒ **`SoulSpace` now serves both the gate and the graph-owner key** (`src/message.rs:674`), so classification and key derivation cannot drift. Gun's one legitimate exception — the `pub` child whose value is the node's own key — is preserved.
+  - **An earlier revision of this section cited `2db5004` alone**, which is the one commit of the two that explicitly disclaims closing anything.
 - **Pinned:** `unsigned_put_into_content_tilde_soul_is_rejected` · `unsigned_plain_value_into_tilde_soul_is_rejected` · `unsigned_link_into_tilde_soul_is_rejected` · `unsigned_number_into_tilde_soul_is_rejected` · `bare_pub_child_in_non_owner_signed_soul_is_rejected` · `claimed_pubkey_matches_gun_opt_pub`.
 
 **Case B — three segments: `~abc.def.ghi`.** Gun's `split(pubcut).slice(0,2)` truncates to `abc.def`; BEAM's `claimed_pubkey` (`src/message.rs:607`) splits and `.take(2)`s, so it too yields `abc.def` and discards `ghi`. **These now agree** — `claimed_pubkey_matches_gun_opt_pub` pins `("abc~def.ghi.jkl", Some("def.ghi"))` directly.
@@ -577,7 +581,9 @@ fn encode_path(path: &str) -> Result<String, SeaError> {
 
 That ratio is the reason §8.2 lived undetected, and the reason §8.3 was trusted without a measurement for four laps, which is how a false caution survived. **§8.3 then went wrong in the opposite direction when it was finally measured, and was corrected and fixed for real on a third lap** (see that section: the defect was genuine, the all-clear was not).
 
-**`encode_path` now has five direct unit tests** (§8.8). **`grant()` and `verify_trust()` still have no direct unit test** — they are exercised only through `accept_grant_*`, which is a real gap and the reason §8.2 survived.
+**`encode_path` now has five direct unit tests** (§8.8). **`grant()` and `verify_trust()` also have direct tests** — an earlier revision of this paragraph claimed they did not, and that was false: `grant_rejects_unauthenticated_user` and five `verify_trust_*` tests call them straight, not through `accept_grant`.
+
+⚠️ **That false claim is worth recording rather than quietly deleting, because it is the same class this section exists to warn about**: the LOC/test-count was re-measured and corrected, and the prose beside it was not. A stale caution rots downward and reads as diligence.
 
 **⚠️ EVERY NUMBER IN THIS SECTION IS A MEASUREMENT WITH A TIMESTAMP. Re-count before quoting it.** The instrument is `wc -l < src/sea/user.rs` and `grep -cE '^\s*#\[(tokio::)?test' src/sea/user.rs` — both one line, both cheap, and neither is a memory.
 
@@ -594,6 +600,58 @@ Measured: `BLOB_PLUS_IS_OBJECT=true` and `HAS_OPT_CERT=true`, `OPT_CERT_EQUALS_B
 **BEAM reads the BLOB form only** — `src/message.rs:777-782` parses the wire text into `BlobEnv { star, plus, colon, tilde }` and takes `star` (putter) and `plus` (cert) from there. `msg.opt.cert` is **not** consulted, and does not need to be: the two are equal in every frame measured, so reading one is sufficient — but a reader must know *which* one, because a frame where they disagree would be a divergence BEAM cannot see.
 
 **⚠️ THE BRIEF'S CLAIM WAS WRONG, AND SO WAS THE PLAN'S.** The plan card (§2.6) asserts the cert object is *dropped* by `Value::from_json_ref`. **The blueprint falsified this and I confirm it from source:** `src/types.rs:242` maps `SerdeJsonValue::String(s) => Ok(Value::Text(s.clone()))`, and the wire blob **is a JSON string**, so the whole envelope — cert included — is stored verbatim as `Value::Text`. The drop path at `src/types.rs:247-253` applies only to *objects without a `#`*, which this wire shape never takes. **⇒ The cert is preserved and never inspected.** That is better news than the plan assumed: the gate can read what is already there.
+
+### §8.12 ⚠️ METADATA-LESS FRAMES WERE ACCEPTED INTO SIGNED SPACE — **FIXED 2026-11-28**
+
+**This was a real authentication bypass, pre-existing since before the current arc, and it survived every prior pass on this path.** It was found by attacking the artifact rather than by reading it, and the finding is recorded in full because the mechanism is the durable part.
+
+**The defect.** `verify_sig` opened with:
+
+```rust
+let timestamps = match node_data.get("_").and_then(|m| m.get(">")).and_then(|t| t.as_object()) {
+    Some(t) => t,
+    None => return Ok(()),          // ← "nothing to verify"
+};
+```
+
+The comment above it read: *"Gun.js tolerates missing metadata in relay messages."* **That claim is false**, and it was the whole justification.
+
+**Gun's actual behaviour** — `gun.js` v0.2020.1241, at the graph layer that runs *before* SEA sees a put:
+
+```
+:335  if(!(tmp = node._)){ err = ...+"no meta." }
+:337  if(!(states = tmp['>'])){ err = ...+"no state." }
+:350  if(u === state){ err = ...+"no state."; break }
+```
+
+Gun errors the entire message on a missing `_`, errors it again on a missing `>`, and errors **per key** when a child has no state of its own. It tolerates none of it.
+
+**Why the permissive return was a bypass and not a leniency.** `Ok(())` left `is_public_space = false`, so the only rejection arm (`is_public_space && !allow_public_space`) could not fire — while nothing had been verified. The unsigned child was then:
+
+1. inserted at `updated_at: 0.0` (`updated_at_times.get(&k)…unwrap_or(0.0)`);
+2. passed through `ham_filter`, where an absent cache entry reads `None ⇒ not stale ⇒ New`;
+3. inserted by `memory_storage` at `None ⇒ true`.
+
+**MEASURED end-to-end before the fix**, against `Message::try_from(..., allow_public_space = false)`:
+
+```
+{"put":{"~abc.def":{"evil":"plain-unsigned"}}}                              -> ACCEPTED
+{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{}},"evil":"plain-unsigned"}}} -> ACCEPTED
+```
+
+**Damage was bounded to CREATE-ONLY** — a `0.0` state cannot overwrite an existing child (`LwwOutcome::Keep` on `Ordering::Less`). It could still **forge any child key that did not yet exist in a victim's graph**, which is exactly what the write-certificate ACL exists to prevent.
+
+**Also fixed in the same change — the per-child form.** A child present in the node but *absent from `>`* was likewise never visited by the verification loop (which walks `timestamps`) while `from_put_obj` inserted it regardless. Gun refuses this per key at `:350`. BEAM now refuses it too, in one sweep before the value loop, so the rejection is attributable to verification rather than to value conversion.
+
+**Why it was invisible.** Every fixture in `src/message.rs` carried `_` and `>`. `grep -c '"put": {"[^"]*": {"[^_]'` returned **zero** — the shape that bypassed everything was the one shape nobody had typed. Four tests now cover it, including a **public-space control** so a blanket rejection cannot pass in their place:
+
+- `node_without_metadata_is_rejected_in_signed_space` (both `allow_public_space` values)
+- `node_with_empty_state_map_is_rejected_in_signed_space` (both values)
+- `unstated_sibling_beside_a_stated_child_is_rejected`
+- `metadata_less_public_write_is_still_accepted` — **the direction that matters**: Gun's `check.any` imposes no metadata requirement on a soul that claims no pubkey, so a fix that rejected everything would pass the first three and break every legitimate public write.
+
+⚠️ **What is still NOT measured:** the peer side. Every Gun result above is a source read plus an in-process check; no second peer was stood up. See §8.4.
+
 
 ---
 
@@ -652,7 +710,7 @@ Everything below was verified **this session** against the named artifact. Nothi
 
 1. **§5.4 is resolved in code but no longer has a ruling behind it.** `lex_lone_lt_is_a_less_or_equal_bound` implements the measured `<=` semantics; **ruling R1 says the opposite and is now stale.** Somebody should record that R1 is superseded, or the next reader will find a test and a ruling that disagree and have no way to order them. **Highest-priority documentation question in this document.**
 2. **Peer-side enforcement has never been observed** (§8.4). Every verdict in this document is the writer's own `check.pub`.
-3. **`abc~def.ghi` has never been exercised on a wire** (§8.7 Case A), and it is the most security-relevant item here. BEAM would accept it unsigned with `allow_public_space` true.
+3. **`abc~def.ghi` has no two-peer wire test** (§8.7 Case A) — but it is no longer accepted unsigned. `unsigned_put_into_content_tilde_soul_is_rejected` loops `for aps in [true, false]` and asserts rejection on both, so `allow_public_space` no longer opens it. **Rejected in-process against Gun's own `check.pub`; still not observed on a live second peer.**
 4. **`wb` behaviour is entirely unmeasured** — read-only from source, never driven end-to-end.
 5. **`e` expiry enforcement was never driven end-to-end against a real Gun peer.** The `msg.put['>'] > parseFloat(data.e)` comparison is read as plausible, not run.
 6. **The `+`-must-contain-certificant rule was tested only in a reimplementation** (returning `PATH_MUST_CONTAIN_CERTIFICANT`), never end-to-end.

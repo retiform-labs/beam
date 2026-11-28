@@ -149,7 +149,31 @@ envelope and the certificate are simultaneously present:
   build, never the `chrome-headless-shell` that silently kills pages running
   wasm async runtimes.
 
-#### Security
+#### Security — FIXED: metadata-less frames were accepted into signed space
+
+- **An authentication bypass, pre-existing, closed 2026-11-28.** `verify_sig`
+  returned `Ok(())` whenever a node carried no `_`/`>` metadata, on a comment
+  claiming *"Gun.js tolerates missing metadata in relay messages."* That claim
+  is false: `gun.js` (v0.2020.1241) errors the whole message at `:335`
+  (`no meta.`) and `:337` (`no state.`), and errors per key at `:350`
+  (`no state.`). It tolerates none of it.
+  Because `verify_sig` returned Ok, `is_public_space` stayed `false`, so the
+  only rejection arm could not fire while nothing was verified. The unsigned
+  child was inserted at `updated_at: 0.0`, passed `ham_filter` (`cached None ⇒
+  not stale`), and was inserted by `memory_storage` (`None ⇒ true`).
+  **MEASURED before the fix, at `allow_public_space = false`:** both
+  `{"put":{"~abc.def":{"evil":"plain-unsigned"}}}` and its `"_":{">":{}}`
+  variant were ACCEPTED. **Damage was create-only** — a `0.0` state cannot
+  overwrite an existing child — but forging a child key that does not yet exist
+  is exactly what the ACL exists to prevent.
+- **The per-child form, fixed in the same change.** A child present in the node
+  but absent from `>` was never visited by the verification loop (it walks
+  `timestamps`) while `from_put_obj` inserted it regardless. Gun refuses it per
+  key; BEAM now does too.
+- **Why it was invisible:** every fixture in the file carried `_` and `>` — the
+  bypassing shape was the one shape nobody had typed. Four tests now cover it,
+  including a **public-space control** (`metadata_less_public_write_is_still_accepted`)
+  so a blanket rejection cannot pass in their place.
 
 - `SECURITY.md` now states what the certificate ACL enforces, what it does
   **not** (no global rejection — the ceiling is per-peer), and the known
