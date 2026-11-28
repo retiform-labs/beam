@@ -313,11 +313,38 @@ pub async fn certify(
 }
 
 /// Verify a signed certificate against authority pubkey (sync).
+///
+/// # Lossy path
+///
+/// This takes an already-parsed certificate envelope. When `m` arrived as a
+/// JSON **string** -- which is the shape [`certify`] itself produces -- the
+/// signed bytes are that string's content and this function verifies them
+/// verbatim, so it is byte-exact.
+///
+/// It is NOT faithful for a real Gun.js certificate, where `m` is an **object**
+/// on the wire: this path must re-serialise it, `serde_json` reorders the keys,
+/// and the signature no longer covers the bytes being hashed. For that shape use
+/// [`verify_certificate_raw`], which verifies the received text exactly.
 pub fn verify_certificate(
     signed_cert: &JsonValue,
     authority_pubkey: &str,
 ) -> Result<JsonValue, SeaError> {
     certify::verify_certificate(signed_cert, authority_pubkey)
+}
+
+/// Verify a signed certificate from its **raw** transmitted text (sync).
+///
+/// Takes `m` as the exact JSON text that was received and `s` as its base64
+/// signature, so an object-shaped certificate keeps its original key order and
+/// the signature covers the bytes actually signed. Use this for any certificate
+/// that came from a Gun peer; [`verify_certificate`] is only faithful for
+/// `m`-as-string envelopes such as the ones [`certify`] produces.
+pub fn verify_certificate_raw(
+    cert_m_json: &str,
+    cert_s_b64: &str,
+    authority_pubkey: &str,
+) -> Result<JsonValue, SeaError> {
+    certify::verify_certificate_raw(cert_m_json, cert_s_b64, authority_pubkey)
 }
 
 /// Check if a pubkey appears in certificate's certificants list.
@@ -810,5 +837,38 @@ mod tests {
             decrypted, secret_data,
             "Alice's self-encrypted copy should match original"
         );
+    }
+
+    /// Reachability — `verify_certificate_raw` is exported at the `sea` ROOT,
+    /// not merely public inside `sea::certify`. Without this, a caller reaching
+    /// for the byte-exact variant must know a submodule path, and a later
+    /// tidy-up could un-export it with nothing failing.
+    ///
+    /// The fixture is built through the PUBLIC api: `certify` emits an
+    /// `m`-as-string envelope, so its own string content is exactly the text
+    /// that was signed and can be replayed through the raw entry point.
+    #[tokio::test]
+    async fn verify_certificate_raw_is_reexported_at_the_sea_root() {
+        let authority = generate_pair().await.unwrap();
+        let signed = certify(
+            &["certificantpub".to_string()],
+            Some(&json!({"w": "skills/", "r": ".*", "rb": "", "wb": ""})),
+            &authority,
+        )
+        .await
+        .unwrap();
+
+        let m = signed["m"].as_str().expect("certify emits m as a string");
+        let s = signed["s"].as_str().expect("s is a string");
+
+        // Called through the `sea` root re-export, not the submodule path.
+        let payload = verify_certificate_raw(m, s, &authority.pub_key)
+            .expect("the sea-root re-export must verify a certificate");
+        assert!(is_pubkey_certified(&payload, "certificantpub"));
+        assert_eq!(payload["w"].as_str(), Some("skills/"));
+
+        // And it is the SAME certificate the parsed path accepts, so the two
+        // entry points agree on our own shape.
+        assert!(verify_certificate(&signed, &authority.pub_key).is_ok());
     }
 }
