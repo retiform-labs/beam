@@ -1,0 +1,528 @@
+# BEAM × Gun.js SEA — Divergences from Reference Behaviour
+
+**Status:** live document · authored 2026-11-27 · repo `/home/guan/src/beam` · branch `master` · HEAD `886a22e` · crate `beamdb` v0.19.2 · lib name `beam`.
+
+**Reference copies measured this session** — see §9. Every Gun citation below is `gun-js/sea/index.js:LINE` at **v0.2020.1239**, except where a line is explicitly attributed to the vendored **v0.2020.1241** copy.
+
+---
+
+## §1 Why this document exists
+
+BEAM targets **byte-level interoperability** with Gun.js SEA, not merely behavioural similarity. A signature BEAM produces must verify under `SEA.verify`; a certificate `SEA.certify` mints must be enforceable by BEAM; a write Gun accepts must be accepted and one Gun rejects must be rejected.
+
+That goal has a consequence: every place BEAM does something *different* is either **a deliberate exception with a stated reason** or **a defect**. There is no third category, and the two are indistinguishable to a reader who arrives later and finds the code doing the odd thing.
+
+This file is the register. If you are about to make BEAM match Gun somewhere listed here, read the entry first — several of these are places where matching Gun would reintroduce a security hole or a silent data loss. Conversely, if you find a divergence that is **not** in this file, that is evidence of a defect, not evidence of a decision.
+
+> **⚠️ The most important thing on this page: the enforcement layer is NOT BUILT.** As of `886a22e`, BEAM performs **no** certificate enforcement at all. `grep -rn "check_cert\|fn lex_match\|struct Lex\|struct Policy\|Certificants" src/` returns **zero hits**. §3 is shipped code. §4, §5, §6 and §7 describe **ruled design intent** for a gate that does not yet exist. Do not read them as descriptions of current behaviour.
+
+---
+
+## §2 The calibration law
+
+Freeman, verbatim:
+
+> *"if it works for gunjs it must work for beam... the same tests that work for gun must work for beam, verbatim"*
+> *"remember we don't want to alter the test criteria if it worked for gun."*
+
+**The default is to match.** Every divergence below is an exception that requires a stated reason, and a reader is entitled to demand that reason of any entry here.
+
+**The method is calibration, not assertion.** Before a test's criteria are relaxed because BEAM fails it, the identical test is run against Gun.js: find the level Gun passes, confirm Gun green, then require BEAM to pass *that* test verbatim. Criteria are never bent for BEAM alone. Failures above Gun's ceiling become documented **BEAM ≥ Gun** data, not test changes.
+
+**Where a divergence is deliberate, both behaviours are pinned.** Gun's actual behaviour gets a test beside BEAM's chosen behaviour, so the divergence cannot drift unrecorded and a future reader cannot "fix" one into the other by accident.
+
+**A divergence is only a guarantee if a test asserts it.** Where an entry below says *not yet pinned*, that entry is a **documented intention**, not a promise the code keeps.
+
+---
+
+## §3 Breaking changes — wire-incompatible with pre-existing BEAM data
+
+These two are shipped, and an operator must know them before upgrading.
+
+### §3.1 Double-hash (commit `4265723`)
+
+**What Gun does.** `gun-js/sea/sign.js:28` computes `var hash = await sha(json)`, then hands that digest to WebCrypto's `sign({name:'ECDSA', hash:{name:'SHA-256'}}, …)`, which hashes it **again**. The covered bytes are therefore `SHA256(SHA256(json))`. `gun-js/sea/verify.js:20` mirrors it: `var hash = await sha(json.m)` then the same call.
+
+**What BEAM did.** `sea::sign` and `sea::verify` passed `message.as_bytes()` straight to `p256`, which implements ES256 and hashes internally — a **single** SHA-256. Neither side could verify the other.
+
+**What BEAM does now.** `src/sea/sign.rs:104-105`:
+
+```rust
+let digest = Sha256::digest(message.as_bytes());
+let signature: Signature = signing_key.sign(&digest);
+```
+
+and `src/sea/verify.rs:142-144` mirrors it on the verify side. Both are pre-hashing and letting `p256` apply the second hash.
+
+**Why.** Full parity, per §2. A "try both" fallback would accept signatures we cannot attribute and would poison the test criteria — the exact thing the calibration law forbids.
+
+**Breaking.** Any artefact signed by BEAM **before** `4265723` no longer verifies under BEAM, and was never Gun-verifiable. CHANGELOG entry required. The break is correct: those artefacts were never interoperable, so nothing that worked has stopped working.
+
+**Pinned.** `sea_sign_matches_gun_double_hash` (`src/sea/verify.rs:558`) · `verify_sync_raw_rejects_single_hash_signature` (`src/sea/verify.rs:445`) — the latter is the adversarial half: it proves single-hash signatures are *refused*, so we did not silently accept both.
+
+### §3.2 Signature base64 alphabet (commit `8fe9a44`)
+
+**What Gun does.** `gun-js/sea/sign.js:31` — `shim.Buffer.from(sig,'binary').toString(opt.encode || 'base64')`. Default is **standard, padded** base64.
+
+**What BEAM did.** `BASE64_URL_SAFE_NO_PAD` on both sign and verify, so it could not decode any real Gun signature. Proven end-to-end, not inferred: a genuine Gun signature in an existing fixture contains `+`, `/` and `==`, every one of which the url-safe decoder rejects.
+
+**What BEAM does now.**
+- `src/sea/sign.rs:121` — `BASE64_STANDARD.encode(&sig_bytes[..])`.
+- `src/sea/verify.rs:82-95` — one private `decode_signature` that tries `BASE64_STANDARD` first, falls back to `BASE64_URL_SAFE_NO_PAD`, then **asserts exactly 64 bytes**.
+
+**Why standard-first, and why the fallback is not sloppiness.** Signatures written before the fix live in user graph nodes and grant payloads; rejecting url-safe would strand every account and grant on disk. Standard-first is unambiguous rather than lenient: a 64-byte signature is 88 chars padded, so strict-padding STANDARD rejects unpadded url-safe input and the fallback fires deterministically. The length assertion is load-bearing — a permissive decoder returning empty or short bytes pushes malformed input into a misleading crypto error.
+
+**⚠️ Public keys are deliberately UNCHANGED and must stay base64url.** `gun-js/sea/pair.js:29-31` exports the key as a JWK and sets `key.pub = pub.x + '.' + pub.y`, and JWK coordinates **are** base64url-no-pad. BEAM mirrors that at `src/sea/verify.rs:117-120` and `src/message.rs:777-782`. **Two encodings, two reasons.** A signature is a raw 64-byte value Gun chose to spell with standard base64; a public key is a pair of JWK coordinates that happen to be base64url. Do not "unify" them — doing so breaks either every signature or every key.
+
+**Pinned.** `decode_signature_accepts_a_real_gun_signature` (`src/sea/verify.rs:611`) · `verify_bytes_accepts_a_real_gun_signature` (`:632`) · `verify_sync_raw_accepts_both_signature_alphabets` (`:669`, asserts both spellings decode to identical bytes *and* that the spellings differ) · `sign_emits_standard_base64_alphabet` (`:695`, asserts the charset contains no `-`/`_`).
+
+---
+
+## §4 Where BEAM is deliberately CORRECT and Gun is buggy
+
+Each entry names what Gun does with its line, what BEAM will do, why, and whether a test pins it. **None of the BEAM behaviours in this section exist in the tree yet** — they are the ruled contract for the T2 gate. They are listed here so that when the gate lands, the divergence is already documented and nobody reads it as a regression.
+
+### §4.1 Multi-certificant certificates certify NOBODY in Gun
+
+**What Gun does.** `gun-js/sea/index.js:102`:
+
+```js
+if (u !== data && data.c && data.w && (data.c === certificant || data.c.indexOf('*' || certificant) > -1)) {
+```
+
+`'*' || certificant` evaluates to `'*'` — a non-empty string is truthy, so `||` short-circuits. The expression is **always** `data.c.indexOf('*')`. On an **array**, `indexOf('*')` is `-1`, so the whole condition is false, the verify callback is never invoked, `eve.to.next` never fires, and **the put is silently dropped with no error to the caller.**
+
+Measured end-to-end, both orderings, against Gun v0.2020.1241:
+
+| `c` shape | certificants | result |
+|---|---|---|
+| string | `"[del.pub]"` | **accepted** |
+| `ARRAY[2]` | `[owner.pub, del.pub]` | **rejected** |
+| `ARRAY[2]` | `[del.pub, owner.pub]` | **rejected** |
+| string | `"*"` | **accepted** |
+
+**What BEAM will do.** Membership = exact match, wildcard match, or array containment:
+
+```
+c == putter   ||   c == "*"   ||   (is_array(c) && (c.contains(putter) || c.contains("*")))
+```
+
+**Why.** A user who mints a cert for two delegates and finds that *neither* can write has no error to inspect and no path to diagnosis. Writing that into BEAM means a legitimate delegation fails silently **on the security-critical path**. Per §2 the calibration law exists to stop BEAM bending criteria for itself — it does not require BEAM to reproduce a bug the reference fails, and here Gun does not pass the test of its own authored contract ("these certificants may write").
+
+**Divergence is real and must stay visible.** Gun's actual behaviour is pinned beside BEAM's, so a future reader comparing logs knows why the same cert behaves differently.
+
+**Pinned.** *Not yet pinned* — no `Certificants` type exists in the tree (`grep` returns zero hits). The existing `is_certified` (`src/sea/certify.rs:136-142`) is **array-only** (`as_array()`) and therefore already diverges from Gun in the opposite direction: it rejects a bare-string `c`, which Gun accepts. Both behaviours must be pinned when T2 lands.
+
+### §4.2 Wildcard certificants match on a SUBSTRING in Gun
+
+**What Gun does.** Same line, `gun-js/sea/index.js:102`. For a **string** `c`, `indexOf('*')` is a substring search, not an equality test. A certificant value of `"abc*def"` therefore waves **everyone** through, because `indexOf('*')` finds the asterisk anywhere.
+
+**What BEAM will do.** Wildcard requires **exact** `"*"`. No substring semantics.
+
+**Why.** A cert containing `*` as part of a longer string is almost certainly not the author's intent — it is far more likely a malformed or hostile cert. `indexOf` makes it a universal key.
+
+**Pinned.** *Not yet pinned.*
+
+### §4.3 `*` without `+` — Gun lets any peer self-sign into any owner graph
+
+**What Gun does.** `gun-js/sea/index.js:180-190`. The receiver requires the certificate only when **all three** of `raw['+']`, `raw['+']['m']`, `raw['+']['s']` and `raw['*']` are present. The `else` branch at `:186-188` is:
+
+```js
+} else {
+  msg.put['='] = data;
+  return eve.to.next(msg);
+}
+```
+
+⇒ **A put that sets `*: putterPub` and carries no certificate is accepted.** `SEA.verify(packed, raw['*'] || pub, …)` at `:174` then verifies the payload signature under the **putter's own key**, and the put sails through. A hostile peer can therefore sign its own write into **any** `~owner` graph by claiming a putter key it controls.
+
+**What BEAM will do.** Reject: `*` present without `+` is `cert_missing_plus`, a hard rejection.
+
+**Why.** This defeats the entire ACL. It is the same reasoning as §4.1 — never reproduce Gun's own bug on a security path. It is also strictly *more* restrictive than Gun, so a legitimate deployment loses nothing: any correct client sends both fields.
+
+**⚠️ This was read from source, never observed on a live peer-to-peer wire.** See §8.4 — peer-side enforcement has never been measured.
+
+**Pinned.** *Not yet pinned.*
+
+### §4.4 A failed certificate is a SILENT DROP in Gun, a loud rejection in BEAM
+
+**What Gun does.** `gun-js/sea/index.js:95-127`. The `verify` closure's final line is a bare `return` at `:126`, with **no `no()` call and no `cb`**. A failed cert signature, or a missing `w`, reaches that line and returns. The put is **never rejected, never acknowledged, and never propagated** — it simply disappears.
+
+**What BEAM will do.** Return `Err` from `verify_sig`, which propagates out of `from_put_obj` (`src/message.rs:880-882`) and rejects the entire put.
+
+**Why.** A silent drop is undiagnosable. But the divergence matters most for **comparison work**: when you are reading Gun and BEAM logs side by side, Gun's absence of an error is not evidence of acceptance. This entry exists so that a difference in *logging* is not mistaken for a difference in *verdict*.
+
+**Pinned.** *Not yet pinned* — but note `src/message.rs:880-882` already returns `Err(e)` on signature failure, so BEAM's loud path predates this document.
+
+---
+
+## §5 Faithful to the letter, including the odd parts
+
+These BEAM will reproduce **exactly**, even where the semantics are surprising. They are here because each one is something a well-meaning reader would "improve" into a divergence.
+
+### §5.0 ⚠️ THE LIVE FUNCTION IS `src/shim.js`, NOT THE ONE IN `sea/index.js`
+
+**`Gun.text` does not exist in Node.** Measured: `typeof require('gun').text === 'undefined'`. Gun's compat IIFE in `gun.js` opens with a browser-global guard (`if(''+u == typeof Gun){ return }`) which returns early in module scope, so `Type.text` is never attached.
+
+The function that actually runs is installed by **`gun-js/src/shim.js:11-27`**, a plain top-level assignment executed on `require('gun')`. `gun-js/sea/index.js:105` reads `String.match = String.match || Gun.text.match` — the `||` **short-circuits** because `shim.js` already assigned it, so the RHS is never evaluated. **That is why the writer/enforcer path works at all despite `Gun.text` being undefined.**
+
+**⇒ Model the `shim.js` copy.** Its `tmp` chain at `:18` is `(o['*'] || o['>'])` — **two terms, no `'<'`** — whereas the legacy `Type.text.match` in `gun.js` carries three. The tree I read has both variants in one package; for `<`-only lexes I measured the live one (below) and it behaves as a genuine `<=` range.
+
+### §5.1 A bare-string write policy is EXACT-ONLY
+
+`shim.js:13` — `if('string' == typeof o){ o = {'=': o} }`. A bare string becomes an exact term, and `'='` is **exclusive** (`:17` — `if(u !== o['=']){ return false }` fires before any prefix or range test).
+
+Measured: `String.match('shared/thing','shared/thing')` → **true** · `String.match('shared/thing','shared')` → **false** · `String.match('shared/thing','shared/*')` → **false**.
+
+**⇒ `*` inside a string is a literal character.** A policy of `'shared/*'` matches a candidate literally beginning `shared/*`, which no real path does. It is not a glob and it authorises nothing.
+
+### §5.2 `*` is a PREFIX operator, object-key only, and it crosses `/`
+
+`shim.js:18-19` — `tmp = (o['*'] || o['>'])`, then `if(t.slice(0, (tmp||'').length) === tmp){ return true }`.
+
+Measured: `String.match('a/b/c', {'*':'a/'})` → **true** (prefix crosses the separator, no path-segment awareness exists) · `String.match('ab', {'*':'*b'})` → **false** (no suffix match) · `String.match('shared/thing', {'*':'shared/*'})` → **false** (the `*` is a literal inside the value).
+
+**⚠️ One trap the Rust port must not fall into:** the comparison at `:19` is against `tmp`, **not** `(tmp||'')`. `(tmp||'')` computes only the *length*. So when `tmp` is `undefined` the comparison is `'' === undefined` → false, and an absent prefix does **not** match everything. Model as `Option<&str>`: `Some(p) => candidate.starts_with(p)`, `None => false`. **Never** `unwrap_or("")`.
+
+### §5.3 No `?` wildcard, no suffix match, case sensitive
+
+Measured: `String.match('abc','a?c')` → **false** (a `?` is a literal; `'a?c'` matches only the literal `'a?c'`) · `String.match('Abc', {'=':'abc'})` → **false**.
+
+There is no regex engine here. The only modes are exact, prefix, and lexical range.
+
+### §5.4 🔴 A lone `<` is a genuine `<=` RANGE — not allow-nothing
+
+**Measured on Gun v0.2020.1241 with the live `String.match`:**
+
+| candidate | lex | result |
+|---|---|---|
+| `""` | `{'<':'c'}` | **true** |
+| `"a"` | `{'<':'m'}` | **true** |
+| `"m"` | `{'<':'m'}` | **true** |
+| `"z"` | `{'<':'m'}` | **false** |
+| `"mary"` | `{'<':'m'}` | **false** |
+| `""` | `{'<':''}` | **true** |
+| `"x"` | `{'<':''}` | **false** |
+
+**The mechanism**, traced against the live source: with `o = {'<':'c'}` and `t = ""` — `tmp` at `:15` is `'c'`; `t === tmp` false; `'='` absent so `:17` does not fire; `tmp` at `:18` is `undefined` so the prefix test at `:19` is `'' === undefined` → false; `'*'` absent so `:20` does not fire; `:21` requires **both** `'>'` and `'<'` absent, and `'<'` is present, so it is skipped; `:24` requires `'>'` present, skipped; **`:25` is `if(u !== o['<'] && t <= o['<'])` → `undefined !== 'c'` is TRUE, and `"" <= "c"` is TRUE → returns true.**
+
+⇒ **`{'<':X}` alone means `candidate <= X`.** It is a real upper-bound operator, not an equality test and not allow-nothing.
+
+**🔴 THIS CONTRADICTS A RECORDED RULING. Both sides, unresolved:**
+- **Side A — the brief for this document, and the measurement above:** `String.match("", {'<':'c'})` is **TRUE**.
+- **Side B — the T2 blueprint and ruling R1** (`drawer_wing_beam_acl-parity-recon_a1942a7d6abef4725a3a7f8d` §5; `…_0ffbb5f8ae458dc3d53ade51`, R1): the source trace concludes **FALSE**, gun's `test/common.js:141/144` is cited as corroboration, and R1 rules that *"a lone-`<` write policy is allow-nothing... faithful AND fail-closed, so no extra machinery is needed."*
+
+**The trace's error is identifiable:** it holds that at `:25`, `u !== '<'` is false. It is false only when `o['<']` is **absent**; here `o['<'] === 'c'`, so `undefined !== 'c'` is **true** and the branch fires.
+
+**And the corroboration does not corroborate.** `test/common.js:141` asserts `String.match("mary", {'<':'m'})` is NOT ok — measured **false**, consistent with both readings, because `"mary" > "m"`. `:144` asserts `String.match("m", {'<':'m'})` IS ok — measured **true**, also consistent with both, because that is exact equality. **Neither line tests the `""` case, so neither distinguishes `<=` from `===`.**
+
+**⚠️ THE DIRECTION MATTERS, AND IT IS THE DANGEROUS ONE.** Side B concluded allow-nothing (fail-closed). The measurement says a lone-`<` policy **allows every candidate at or below the bound — including `""`**. Since `path === ''` for any soul with no `/`, a `{'<':X}`-only write policy therefore **permits any write to a soul whose path is empty**. Treating it as allow-nothing would be a fail-open error dressed as caution.
+
+**This needs a ruling before the gate is built.** It is not adjudicated here.
+
+### §5.5 `path === ''` makes the `+` rule vacuous
+
+`gun-js/sea/index.js:110` — `if (lex['+'] && lex['+'].indexOf('*') > -1 && path && path.indexOf(certificant) == -1 && key.indexOf(certificant) == -1) return no(...)`.
+
+The `path &&` term means: **when the soul has no `/`, the rule is skipped entirely and the write is allowed.** BEAM will reproduce this and **assert ALLOW in a test with a comment naming it as Gun's behaviour** — per §2, faithful is the default, and a silent "fix" here would be an unrecorded divergence.
+
+### §5.6 A `w` that is neither array, object, nor string normalises to `[]` ⇒ REJECT
+
+`gun-js/sea/index.js:106` — `const w = Array.isArray(data.w) ? data.w : typeof data.w === 'object' || typeof data.w === 'string' ? [data.w] : []`.
+
+Anything else yields `[]`, the `for` loop never runs, control falls through to `return no("Certificate verification fail.")` at `:123`. **⇒ Rejection, not acceptance.** BEAM must not default a malformed policy to permissive: malformed input is `Err`, never `Ok`.
+
+### §5.7 🔴 THE SHARP TRAP — the same policy gives opposite verdicts by soul depth
+
+Disjunct D4 at `gun-js/sea/index.js:108` tests `String.match((path ? path + '/' + key : key), lex['#'] || lex)`. With a bare-string policy, `lex['#']` is undefined so the candidate is matched against `lex` itself, i.e. against `path + '/' + key`.
+
+**Worked example, measured end-to-end against Gun v0.2020.1241** with policy `{write:'shared/thing'}` and a single certificant:
+
+| soul | key | `path` | candidate `path+'/'+key` | verdict |
+|---|---|---|---|---|
+| `~owner/shared` | `thing` | `shared` | `shared/thing` | **ACCEPTED** |
+| `~owner/shared/thing` | `thing` | `shared/thing` | `shared/thing/thing` | **`Certificate verification fail.`** |
+
+The second write produced a real error frame (`err: 'Certificate verification fail.'`), confirming rejection rather than a silent drop.
+
+**⇒ The same policy string, the same key, opposite verdicts — decided purely by how many segments the soul has.** The rule is `candidate == path + '/' + key`, not "reject when the soul contains a `/`". BEAM will reproduce this exactly; there is nothing here to fix, and the surprise is Gun's, not ours.
+
+### §5.8 `#` and `.` are ignored by `String.match`
+
+Measured: `String.match('a/b', {'#':'a/b'})` → **false** · `String.match('thing', {'.':'thing'})` → **false**.
+
+`String.match` reads only `=`, `*`, `>`, `<`. The `#`/`.` split is the **caller's** job — `check.pub` at `:108` passes `path` and `key` separately. A lex carrying only `#` therefore matches through D4's `lex['#'] || lex` fallback, not through `String.match` itself. Any Rust port that teaches `lex_match` about `#`/`.` will disagree with Gun on every soul that has a path.
+
+---
+
+## §6 Not implemented, on purpose
+
+### §6.1 `wb` — the write-block map
+
+**What Gun does.** `gun-js/sea/index.js:112-119`. When `data.wb` is present it reaches into the graph for a live answer:
+
+```js
+var root = eve.as.root.$.back(-1)
+if (typeof data.wb === 'string' && '~' !== data.wb.slice(0, 1)) root = root.get('~' + pub)
+return root.get(data.wb).get(certificant).once(value => { // TODO: INTENT TO DEPRECATE.
+  if (value && (value === 1 || value === true)) return no(`Certificant ${certificant} blocked.`)
+  return cb(data)
+})
+```
+
+Gun marks it `// TODO: INTENT TO DEPRECATE` at `:115`.
+
+**What BEAM will do.** Parse `wb` and **ignore** it.
+
+**Why.** Three reasons, and the first is decisive on its own:
+1. **It is the only I/O in the entire check.** Every other decision is a pure function of the signed envelope. Honouring `wb` makes the verdict depend on the receiving peer's local store, which means two honest peers can reach different verdicts on the same put.
+2. **Gun itself intends to remove it.**
+3. It breaks the envelope-only determinism that §7's expiry ruling depends on.
+
+**Pinned.** *Not yet pinned.*
+
+### §6.2 `r` — read policies
+
+**What Gun does.** Documents it as future work. `gun-js/sea/index.js:101`:
+
+```js
+// "data.w" = lex WRITE permission, in the future, there will be "data.r" which means lex READ permission
+```
+
+Gun **parses `r` into the certificate** (`certify.js` injects it when `policy.read` is set) but **never enforces it**, because enforcement of read access cannot happen at the ingest boundary — a peer that may not read still must be able to store and forward the data.
+
+**What BEAM does and will do.** `src/sea/certify.rs:12` already declares `"r": ".*", // read policy (optional)` in the documented cert shape, and `src/sea/certify.rs:40-47` passes `r` through into the signed payload. **BEAM parses and preserves `r`; it does not enforce it.**
+
+**Why.** Enforcing read policy at the write gate would reject writes that Gun accepts, producing a divergence in the *wrong* direction — BEAM stricter than the reference on a field the reference explicitly declines to enforce. Read control belongs at the transport/decryption layer, not at ingest.
+
+**⚠️ Note the asymmetry this creates with §4:** BEAM is deliberately **stricter** than Gun on `*`-without-`+` (a security hole), and deliberately **matching** on `r` (a documented non-feature). The rule separating them: fix what Gun gets *wrong on a security path*; do not implement what Gun has not *built*.
+
+**Pinned.** *Not yet pinned* — but `certify` already round-trips `r`, which is the property that matters here.
+
+---
+
+## §7 Expiry semantics differ by entry point — deliberately
+
+**What Gun does.** `gun-js/sea/index.js:99`:
+
+```js
+if (u !== data && u !== data.e && msg.put['>'] && msg.put['>'] > parseFloat(data.e)) return no("Certificate expired.")
+```
+
+The comparison is `msg.put['>'] > e` — the **put's own write state**, not the wall clock. This is CRDT-deterministic: every peer reaches the same verdict on the same put, because the comparison uses only data carried in the put. It also rejects on `>` while BEAM's existing check rejects on `<`, which is the same boundary expressed from the other side.
+
+**What BEAM does — TWO semantics, both live.**
+
+| entry point | file:line | clock | semantics |
+|---|---|---|---|
+| `check_expiry` (shared private fn) | `src/sea/certify.rs:57-68` | **wall clock** | `expiry < now` ⇒ reject |
+| `verify_certificate` | `src/sea/certify.rs:92-99` | wall clock, via `check_expiry` | lossy path |
+| `verify_certificate_raw` | `src/sea/certify.rs:125-133` | wall clock, via `check_expiry` | faithful path |
+
+The wall clock is read at `src/sea/certify.rs:59-62`:
+
+```rust
+let now = web_time::SystemTime::now()
+    .duration_since(web_time::UNIX_EPOCH)
+    .unwrap_or_default()
+    .as_millis() as f64;
+if expiry < now {
+    return Err(SeaError::VerificationFailed);
+}
+```
+
+**Why they differ, and why that is deliberate rather than sloppy.** `check_expiry` is shared by both entry points so they **cannot drift** — that was a deliberate extraction. But it uses the wall clock because both entry points pre-date the Gun comparison and are load-bearing for certificates already written to disk. Adopting `put_state` inside `check_expiry` would silently change the meaning of every stored certificate's validity.
+
+**⇒ The ruled design is a third function.** `check_cert(cert, putter, owner, path, key, put_state)` will take `put_state: f64` and compare `put_state > e` — Gun's semantics — leaving `check_expiry` untouched for backward compatibility. **Two semantics, both live, and a caller must know which one it is getting:**
+
+| you want | call |
+|---|---|
+| Gun-compatible, CRDT-deterministic verdict on a received put | `check_cert` (**not yet built**) |
+| backward-compatible verdict on a certificate this crate produced or already stored | `verify_certificate` / `verify_certificate_raw` |
+
+**⚠️ THE HONEST GAP.** Until `check_cert` exists, **BEAM has no Gun-compatible expiry path at all**, and `verify_certificate_raw` — the function the gate is supposed to use — applies a wall clock. A peer verifying the same cert at a different second can reach a different verdict, which is precisely the non-determinism Gun's design avoids. **This is the single largest correctness gap between the shipped code and the ruled design.**
+
+**Pinned.** `verify_certificate_raw_rejects_expired_certificate` (`src/sea/certify.rs`) pins the wall-clock behaviour, including a GREEN control arm and a parsed-path cross-check proving the shared fn is reached from both sides. **Nothing pins the `put_state` semantics, because nothing implements them.**
+
+---
+
+## §8 KNOWN UNFIXED GAPS — the honest list
+
+Each of these is a real defect or an unmeasured claim. None is fixed. Each states what breaks.
+
+### §8.1 `encrypt`/`decrypt` use the wrong base64 alphabet — REAL PARITY GAP
+
+**What Gun does.** `gun-js/sea/encrypt.js:24-26`:
+
+```js
+ct: shim.Buffer.from(ct, 'binary').toString(opt.encode || 'base64'),
+iv: rand.iv.toString(opt.encode || 'base64'),
+s: rand.s.toString(opt.encode || 'base64')
+```
+
+Standard base64. `decrypt.js` reads it the same way.
+
+**What BEAM does.** `src/sea/encrypt.rs:76-78` and `:145-146`, plus `src/sea/decrypt.rs:41-49` and `:127-131`, all use `BASE64_URL_SAFE_NO_PAD`.
+
+**⇒ BEAM cannot decrypt a Gun-encrypted payload, and Gun cannot decrypt a BEAM-encrypted one.** This is the same defect class as §3.2, on a different field.
+
+**Why it is NOT fixed now.** Changing it would break **every encrypted grant and every secret already on disk** — `grant()` and `secret()` both route through `encrypt`/`decrypt` (see §8.2). Signature parity was safe to change in one commit because signatures are transient; ciphertext is at rest. **This needs its own migration with a version marker, not a drive-by fix.**
+
+**Pinned.** *Nothing pins this, because nothing exercises a Gun↔BEAM encryption round-trip.*
+
+### §8.2 `grant()` / `accept_grant()` KDF mismatch — the owner cannot decrypt their own backup
+
+**Measured, not inferred.**
+
+`grant()` writes the owner's backup using **self-encryption**: `src/sea/user.rs:408` calls `encrypt(&json!(sec), pair, None)`, and the self-encryption branch at `src/sea/encrypt.rs:55-61` derives the AES key from `SHA256(epriv + salt)`.
+
+`accept_grant()` opens **every** copy — including the owner's — with the **ECDH** key: `src/sea/user.rs:548` calls `secret(owner_epub, pair)`.
+
+**Two different KDFs ⇒ the owner can never decrypt their own backup through `accept_grant`.** The signature now verifies cleanly first (that was T3.1), so the failure surfaces at decryption, which makes it look like tampering. It is not — it is a key-derivation mismatch.
+
+**Scope note from the lap that found it:** asserting this in the T3.1 commit would have made that commit fail for a reason unrelated to the signature gate, and skipping it silently would have hidden it. The test was therefore rewritten to assert only what its own commit owns — that the owner backup's *signature* verifies against the owner's pubkey and not a third party's — with a comment naming this defect in full.
+
+**Pinned.** *Not pinned as a defect* — the gap is documented in a comment, not asserted by a test.
+
+### §8.3 `verify_trust` calls the LOSSY verifier
+
+`src/sea/user.rs:486` — `verify_certificate(&cert, authority_pubkey).map_err(|_| SeaError::VerificationFailed)?`.
+
+`verify_certificate` is the **lossy** path (see §7 and `src/sea/certify.rs:70-91`): it verifies an already-parsed `Value`, which `serde_json` re-serialises **alphabetically** because this crate has no `preserve_order` feature (`grep -c preserve_order Cargo.toml` → **0**; `serde_json` is declared with only `raw_features` at `Cargo.toml:27`).
+
+**⇒ `verify_trust` rejects any certificate carrying two or more of `r`/`w`/`rb`/`wb`**, because Gun's insertion order `{c,e,r,w,rb,wb}` differs from alphabetical `{c,e,r,rb,w,wb}`. A shallow `{c,w}` cert happens to sort identically and therefore verifies either way — **which hides the defect whenever the test uses the easy shape.**
+
+**Why not fixed.** It is out of the T2 scope and the fix is a one-line swap to `verify_certificate_raw` plus threading the raw `m` text to that call site. **Named, not fixed.**
+
+**Pinned.** `verify_certificate_raw_rejects_alphabetical_reserialisation` (`src/sea/certify.rs:305`) pins the `_raw` side. **Nothing pins `verify_trust`'s behaviour on a block-shaped cert** — the defect is live.
+
+### §8.4 Peer-side enforcement has never been observed
+
+Every measurement in this document — and every measurement in the source recon — was taken on the **writer's own** `check.pub` path. No genuine second peer was ever stood up to receive an over-permissive certificate.
+
+Gun's receiver runs *the same function* (`gun-js/sea/index.js:174-190`), so the mechanism is believed identical. **It has never been seen rejecting.** Anything asserted about peer-side behaviour in this document is inference from source, not observation.
+
+### §8.5 No global write rejection — the ceiling IS the target
+
+**Gun's own words:** *"rejected from being synchronized."* A hostile write lands on the hostile peer's own disk; every correct peer declines to merge it. That is the model.
+
+**Kleppmann & Howard (arXiv 2012.00472, Thm 3.1)** prove the stronger form — global rejection — requires an ordering authority Gun does not have and BEAM is not adding.
+
+**⇒ For Gun compatibility this ceiling is not a shortfall, it is the specification.** Stated here so nobody reads the ACL as providing more than it does.
+
+### §8.6 Gun's silent-drop divergence
+
+Covered as a designed difference in §4.4. Repeated here because it belongs on the *comparison* list too: when reading Gun logs, **the absence of an error is not evidence of acceptance.** A failed cert signature or a missing `w` reaches `gun-js/sea/index.js:126` and returns without `no()` and without `cb`.
+
+### §8.7 `~`-prefix divergence — SECURITY-RELEVANT, NEVER MEASURED
+
+Two distinct cases, both from `SEA.opt.pub` at `gun-js/sea/index.js:207-216` vs BEAM's key extraction at `src/message.rs:723-729`.
+
+**Case A — a `~` that is not the first character: `abc~def.ghi`.**
+- **Gun:** `s.split('~')` takes index `[1]` ⇒ treats this as an **owner graph** for `def.ghi`.
+- **BEAM:** `src/message.rs:876-880` only calls `verify_sig` when `node_id.chars().next() == '~'`. The first character is `a`, so **`verify_sig` is never called**, `is_public_space` stays `true`, and the put is accepted **unsigned** whenever `allow_public_space` is true.
+- **⇒ BEAM accepts unsigned what Gun treats as an owner-graph write.** This is the most serious item on this list.
+- **Never measured on a wire.**
+
+**Case B — three segments: `~abc.def.ghi`.**
+- **Gun:** `split(pubcut).slice(0,2)` truncates to `abc.def`.
+- **BEAM:** `key` becomes `abc.def.ghi`; `src/message.rs:769-775` splits on `.` and takes the first two, so `ghi` is **silently discarded**. A signature over `abc.def` verifies against a soul naming `abc.def.ghi`.
+- **Divergent, unmeasured.**
+
+### §8.8 `encode_path` is not injective
+
+`src/sea/user.rs:296-298`:
+
+```rust
+fn encode_path(path: &str) -> String {
+    path.replace('/', "__")
+}
+```
+
+No escape for the escape, and no inverse. **`a__b` and `a/b` collide on the same graph key.** A grant written for one path is readable through the other.
+
+**Why not fixed.** It is a soul-format change with a wide blast radius — every stored grant node uses this encoding. The honest alternatives are (a) escape the escape, (b) length-prefix, or (c) document the collision and reject ambiguous paths at the API boundary. **Decide with the enumeration in hand, not before.** Named, not fixed.
+
+### §8.9 `src/sea/user.rs` has thin test coverage relative to its risk
+
+Measured: **866 lines, 5 test attributes** at `886a22e` (it was 536 lines / 0 attributes before the T3.1 lap added the five `accept_grant_*` tests). That ratio is the reason §8.2 and §8.3 both lived undetected. `grant()`, `verify_trust()` and `encode_path()` still have no direct unit tests.
+
+**Correction to a figure carried in the plan:** the plan states *"536 LOC, 0 test attributes."* That was true at `b52e1fc` and is **stale** at HEAD — the T3.1 lap added both lines and tests. **Both numbers are stated here; the measured one governs.**
+
+### §8.10 A subtle one — `certify()` emits `m` as a serialised STRING
+
+`src/sea/certify.rs:51` builds a `cert` object and signs it via `super::sign::sign(&cert, authority)`, which serialises `m` to a JSON **string** (`src/sea/sign.rs` → `{m: json, s: …}`).
+
+Gun's `SEA.certify` also produces a string `m`. **So this is faithful, not divergent** — but it is why `verify_certificate` (the parsed path) is adequate for *our own* certs and inadequate for a peer's, and the two facts are the same fact. Recorded because a reader who sees "string `m`" and "object `m`" both mentioned will otherwise assume one is wrong.
+
+### §8.11 `+` is an OBJECT in the blob but a STRING in `msg.opt.cert`
+
+Measured: `BLOB_PLUS_IS_OBJECT=true` and `HAS_OPT_CERT=true`, `OPT_CERT_EQUALS_BLOB_PLUS=true`. **Both forms exist in one frame.** A receiver reading only one is reading half the evidence. BEAM currently reads **neither** (`grep -c 'get("+")\|get("*")' src/message.rs` → **0**).
+
+**⚠️ THE BRIEF'S CLAIM WAS WRONG, AND SO WAS THE PLAN'S.** The plan card (§2.6) asserts the cert object is *dropped* by `Value::from_json_ref`. **The blueprint falsified this and I confirm it from source:** `src/types.rs:242` maps `SerdeJsonValue::String(s) => Ok(Value::Text(s.clone()))`, and the wire blob **is a JSON string**, so the whole envelope — cert included — is stored verbatim as `Value::Text`. The drop path at `src/types.rs:247-253` applies only to *objects without a `#`*, which this wire shape never takes. **⇒ The cert is preserved and never inspected.** That is better news than the plan assumed: the gate can read what is already there.
+
+---
+
+## §9 Where to read the primary sources — TWO DIFFERENT COPIES
+
+**This is not a footnote. Nothing measured on one copy transfers to the other without re-measurement.**
+
+| path | version | what it is |
+|---|---|---|
+| `/home/guan/src/gun-js` | **v0.2020.1239** | the reference checkout, read for source citations |
+| `/home/guan/src/beam/tests/wire-live/node_modules/gun` | **v0.2020.1241** | what the wire-live relay subprocess actually loads, and what every RUN measurement in this document was taken against |
+
+Measured divergence between them: `sea/index.js` is **250 lines** in 1239 and **248 lines** in 1241. Every `sea/index.js` line cited in this document as a Gun citation is the **1239** numbering, verified line by line. The same constructs sit one line earlier in 1241 — verified: `data.c.indexOf` is `:102` in 1239 and `:101` in 1241; `TODO: INTENT TO DEPRECATE` is `:115` and `:114`.
+
+**⇒ Practical rule for anyone re-measuring:** run against `tests/wire-live/node_modules/gun` if you want to match the numbers in this document, and against `/home/guan/src/gun-js` if you want to read the source. **Say which one you used.** A citation without its copy is half a citation.
+
+**⚠️ And the two copies disagree internally on `String.match` as well** — see §5.0. The live function is installed by `src/shim.js`, whose `tmp` chain carries two terms (`o['*'] || o['>']`) where the legacy `Type.text.match` in `gun.js` carries three. Both variants ship in one package. The live one is what enforces, and the live one is what §5 was measured against.
+
+---
+
+## REPORTED
+
+Everything below was verified **this session** against the named artifact. Nothing here is carried from a prior report without re-reading.
+
+**BEAM — read from the tree at `886a22e`, branch `master`, crate `beamdb` v0.19.2:**
+
+- `src/sea/sign.rs:104-105` — pre-hash then sign (double hash). `:121` — `BASE64_STANDARD.encode`.
+- `src/sea/verify.rs:82-95` — `decode_signature`, standard-first with url-safe fallback and a 64-byte assertion. `:117-120` — public key decoded as `BASE64_URL_SAFE_NO_PAD`. `:142-144` — double-hash verify.
+- `src/sea/certify.rs:40-47` — `certify` copies `e`,`r`,`w`,`rb`,`wb` from the policy object. `:57-68` — `check_expiry` uses the **wall clock**. `:92-99` — `verify_certificate` (lossy). `:125-133` — `verify_certificate_raw` (faithful). `:136-142` — `is_certified`, **array-only** via `as_array()`.
+- `src/sea/encrypt.rs:55-61` — self-encryption KDF `SHA256(epriv+salt)`. `:76-78` and `:145-146` — `BASE64_URL_SAFE_NO_PAD` for `ct`/`iv`/`s`.
+- `src/sea/decrypt.rs:41-49` and `:127-131` — `BASE64_URL_SAFE_NO_PAD`.
+- `src/sea/user.rs:296-298` — `encode_path` = `path.replace('/', "__")`, no inverse. `:408` — owner backup via `encrypt(&json!(sec), pair, None)`. `:486` — `verify_trust` calls the lossy `verify_certificate`. `:548` — `accept_grant` derives the ECDH key. **866 lines, 5 test attributes.**
+- `src/message.rs:681` — `fn verify_sig`. `:723-729` — `first_seg` / `~@` fail-open / `&first_seg[1..]`. `:769-775` — `x.y` split taking the first two segments. `:794` — `BASE64_STANDARD` on the old-format path. `:876-882` — `verify_sig` called only when the first char is `~`, `return Err(e)` on failure.
+- `src/types.rs:242` — `String(s) => Ok(Value::Text(s.clone()))`; `:247-253` — object-without-`#` is the only drop path.
+- `src/node.rs:1447-1465` — `PutOptions`, documented *"Currently a no-op; reserved for future enforcement"*, `_options` unused.
+- `Cargo.toml:27` — `serde_json = { version = "1.0.64", features = ["raw_value"] }`. **`preserve_order` is absent** (`grep -c` → 0).
+- **Zero hits** for `check_cert`, `lex_match`, `struct Lex`, `struct Policy`, `Certificants`, and for `get("+")`/`get("*")` in `src/message.rs`. **The ACL gate does not exist.**
+
+**Gun.js — read from `/home/guan/src/gun-js` v0.2020.1239:**
+`sea/index.js:99` (expiry vs `msg.put['>']`), `:101` (`r` is future work), `:102` (`indexOf('*' || certificant)`), `:104-110` (path derivation, `w` normalisation, four disjuncts, `+` rule), `:112-119` (`wb`, `TODO: INTENT TO DEPRECATE` at `:115`), `:123` (verification fail), `:126` (bare `return`, no `no()`, no `cb`), `:158-159` (`+`/`*` injection), `:174` (`SEA.verify(packed, raw['*'] || pub, …)`), `:180-188` (cert required only if all three present; `else` accepts), `:207-216` (`SEA.opt.pub`). `sea/sign.js:28,31`. `sea/verify.js:20,22`. `sea/pair.js:29-31`. `sea/encrypt.js:24-26`. `sea/certify.js:20-27` (certificant normalisation, single-element collapse at `:23`), `:49-56` (insertion order `c,e,r,w,rb,wb`). `src/shim.js:11-27` (the live `String.match`).
+
+**Measured on Gun v0.2020.1241 by execution this session:**
+`typeof require('gun').text === 'undefined'` · the live `String.match` source dumped and read · 20-case lex table (§5.1–§5.4, §5.8) · the lone-`<` table (§5.4) · the layer of `+`/`*` (§8.11, from the prior shard's capture, re-confirmed as consistent) · the same-policy/different-soul-depth pair producing ACCEPT then `Certificate verification fail.` (§5.7).
+
+**Contradictions found and left UNRESOLVED:**
+1. **`String.match("", {'<':'c'})` — brief says TRUE, measurement says TRUE, the T2 blueprint and ruling R1 say FALSE.** Measured TRUE; the blueprint's trace error is identified at §5.4. **R1's conclusion ("allow-nothing") is contradicted by measurement and the direction is fail-open, not fail-closed.** Not adjudicated here.
+2. **`Value::from_json_ref` drops the cert — the plan card says yes, the source says no.** Source governs: the cert is preserved as `Value::Text`. §8.11.
+3. **`user.rs` LOC/test count — the plan says 536/0, HEAD measures 866/5.** Both stated; the measured one governs. §8.9.
+4. **Which `String.match` runs — `sea/index.js` says `Gun.text.match`, the runtime says `shim.js`.** Runtime governs; §5.0.
+5. **`m` insertion order — source implies `: → ~ → + → *`; the prior RUN captured `["*","+",":","~"]`.** Unresolved. Moot for the inner cert under `raw_value`, not moot for diagnosing captured frames.
+
+---
+
+## NAMED UNKNOWNS
+
+1. **§5.4 needs a ruling before the gate is built.** Whether a lone-`<` policy is `<=` (measured) or allow-nothing (ruled R1) changes whether it fails open or closed. **This is the highest-priority open question in this document.**
+2. **Peer-side enforcement has never been observed** (§8.4). Every verdict in this document is the writer's own `check.pub`.
+3. **`abc~def.ghi` has never been exercised on a wire** (§8.7 Case A), and it is the most security-relevant item here. BEAM would accept it unsigned with `allow_public_space` true.
+4. **`wb` behaviour is entirely unmeasured** — read-only from source, never driven end-to-end.
+5. **`e` expiry enforcement was never driven end-to-end against a real Gun peer.** The `msg.put['>'] > parseFloat(data.e)` comparison is read as plausible, not run.
+6. **The `+`-must-contain-certificant rule was tested only in a reimplementation** (returning `PATH_MUST_CONTAIN_CERTIFICANT`), never end-to-end.
+7. **`gun.min.js` vs `src/shim.js` vs `Type.text.match` — three bodies, two variants, one package.** The `<`-only behaviour was measured against the live one; whether the min build agrees is untested.
+8. **No source evidence that Gun collapses a single-element `c` array to a bare string** — `certify.js:23` *does* collapse (`certificants.length === 1` ⇒ return the element), so the collapse is real at the writer, but the blueprint's claim that this is unsupported is itself contradicted by that line. **Both sides stated; `certify.js:23` is the artifact.**
+9. **Whether a BEAM-emitted `+`/`*` blob placed on the wire is accepted by a real Gun receiver** — untested; BEAM reads and writes neither field today.
+10. **The performance cost of a P-256 verification per cert-bearing put** is unmeasured, and this document does not measure it.
+11. **`tests/panic/` (18 scenarios) was not read this session**; its SEA coverage is unknown.
