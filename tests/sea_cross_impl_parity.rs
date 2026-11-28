@@ -1,0 +1,523 @@
+#![cfg(not(target_arch = "wasm32"))]
+//! Cross-implementation parity harness: BEAM <-> real gun.js SEA.
+//!
+//! This is the only test in the tree that executes BOTH crypto implementations
+//! against each other. Every other claim of "Gun.js parity" reasons about
+//! source; this file asserts it.
+//!
+//! # The Gun copy under test -- name it, it matters
+//!
+//! Loads `tests/wire-live/node_modules/gun` = **v0.2020.1241**, vendored
+//! in-tree and the exact copy the wire-live relay loads. Two other copies
+//! exist on this box: `/home/guan/src/gun-js` (v0.2020.1239) and
+//! `tests/wire-mirror/node_modules/gun` (v0.2020.1241). A result here is a
+//! result for **v0.2020.1241 only**; `gun-js` differs by two patch versions
+//! and is not automatically governed by it.
+//!
+//! # Direction coverage
+//!
+//! - **A** BEAM signs -> Gun verifies.
+//! - **B** Gun signs -> BEAM verifies (through the raw-bytes verifier).
+//! - **C** Certificates both ways, using the BLOCK shape `{c,r,w,rb,wb}`.
+//!   The shallow `{c,w}` shape serialises accidentally-alphabetically on both
+//!   sides and would pass while production fails; it is deliberately NOT used.
+//! - **D** A forged signature is rejected by BOTH.
+//!
+//! # These tests are `#[ignore]`d
+//!
+//! They need Node.js and the vendored gun tree. Run them explicitly:
+//!
+//! ```sh
+//! cargo test -p beamdb --test sea_cross_impl_parity -- --ignored --test-threads=1
+//! ```
+//!
+//! A missing Node binary is a **hard failure** when the test is run, never a
+//! silent pass: [`node_bin`] panics naming the exact expected path. A skipped
+//! test reported as a pass is the `falsifier_reality_check` section-6 shape.
+//!
+//! # Regression role
+//!
+//! Once green this is the guard that any future change to `sea::sign`,
+//! `sea::verify`, or `sea::certify` did not silently break wire compatibility.
+
+use beam::sea::{certify, generate_pair, sign, verify_certificate_raw, verify_sync_raw, KeyPair};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Absolute path to the Node binary used when `node` is not on PATH.
+///
+/// `node` is NOT on the non-interactive PATH on this box; nvm owns it.
+const NODE_FALLBACK: &str = "/home/guan/.nvm/versions/node/v22.22.2/bin/node";
+
+/// Locate the Node binary, or panic with a message naming where it was sought.
+///
+/// Order: `BEAM_NODE_BIN` override -> first `node` on `PATH` -> [`NODE_FALLBACK`].
+/// A miss is a failure, not a skip -- see the module doc.
+fn node_bin() -> PathBuf {
+    if let Ok(explicit) = std::env::var("BEAM_NODE_BIN") {
+        let p = PathBuf::from(&explicit);
+        assert!(p.is_file(), "BEAM_NODE_BIN={explicit} is not a file");
+        return p;
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            let candidate = Path::new(dir).join("node");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let fallback = PathBuf::from(NODE_FALLBACK);
+    assert!(
+        fallback.is_file(),
+        "node not found on PATH and the expected fallback {NODE_FALLBACK} does not exist. \
+         This test needs Node.js; set BEAM_NODE_BIN or run `cd tests/wire-live && npm install`."
+    );
+    fallback
+}
+
+/// Directory holding `sea_parity_probe.mjs` and its `node_modules/gun`.
+fn probe_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wire-live")
+}
+
+static REQ_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Run one request through the Node probe and return its `result` object.
+///
+/// Gun prints a greeting and `SEA.certify` prints a warning, so we scan stdout
+/// from the bottom for the last line that parses as a JSON object carrying
+/// `ok`. An `ok:false` line is surfaced as a panic so a probe-side error can
+/// never be mistaken for a passing assertion.
+fn run_probe(req: &Value) -> Value {
+    let dir = probe_dir();
+    let probe = dir.join("sea_parity_probe.mjs");
+    assert!(
+        probe.is_file(),
+        "probe script missing at {}",
+        probe.display()
+    );
+    let n = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let req_path = std::env::temp_dir().join(format!(
+        "beam_sea_parity_req_{}_{n}.json",
+        std::process::id()
+    ));
+    std::fs::write(&req_path, serde_json::to_vec(req).expect("serialize request"))
+        .expect("write request file");
+
+    let out = Command::new(node_bin())
+        .arg(&probe)
+        .arg(&req_path)
+        .current_dir(&dir)
+        .output()
+        .expect("failed to spawn node probe");
+    let _ = std::fs::remove_file(&req_path);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let Some(ok) = v.get("ok") else { continue };
+        if ok.as_bool() == Some(true) {
+            return v.get("result").cloned().unwrap_or(Value::Null);
+        }
+        panic!(
+            "node probe reported an error: {}",
+            v.get("error").cloned().unwrap_or(Value::Null)
+        );
+    }
+    panic!(
+        "node probe produced no parseable result line.\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// A `KeyPair` carrying only signing material, built from a probe-generated pair.
+///
+/// `generate_pair` produces encryption keys as well; the probe's pair has them,
+/// but the parity assertions below are signature-only so they are left unset.
+fn signing_pair(pub_key: &str, priv_key: &str) -> KeyPair {
+    KeyPair {
+        pub_key: pub_key.to_string(),
+        priv_key: priv_key.to_string(),
+        epub_key: None,
+        epriv_key: None,
+    }
+}
+
+/// Fetch a fresh gun.js-generated pair from the probe.
+fn gun_pair() -> (String, String) {
+    let r = run_probe(&json!({"op": "pair"}));
+    let pub_key = r["pub"].as_str().expect("probe pair.pub").to_string();
+    let priv_key = r["priv"].as_str().expect("probe pair.priv").to_string();
+    (pub_key, priv_key)
+}
+
+/// Replace one character of a base64 signature, far from the padding.
+///
+/// Index 5 is well inside the 88-character standard-base64 encoding of a
+/// 64-byte signature, so the string stays a well-formed base64 blob of the
+/// same length and the only thing that changes is the signed value.
+fn forge_signature(s: &str) -> String {
+    let mut chars: Vec<char> = s.chars().collect();
+    assert!(chars.len() > 10, "signature unexpectedly short: {s}");
+    chars[5] = if chars[5] == 'A' { 'B' } else { 'A' };
+    chars.into_iter().collect()
+}
+
+// ---------------------------------------------------------------------------
+// Direction A -- BEAM signs, gun.js verifies
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_a_beam_signs_gun_verifies() {
+    // Key material from GUN -- so this also proves BEAM accepts gun's key
+    // encoding (`pub` = "x.y" base64url, `priv` = 32-byte base64url scalar).
+    let (pub_key, priv_key) = gun_pair();
+    let pair = signing_pair(&pub_key, &priv_key);
+
+    let payload = json!({"hello": "world", "n": 42, "nested": {"a": [1, 2, 3]}});
+    let signed = sign(&payload, &pair).await.expect("BEAM sign");
+
+    // BEAM puts the serialised text in `m` as a JSON *string*; gun's `sha()`
+    // hashes a string argument verbatim, so both sides hash the same bytes.
+    let m = signed["m"].as_str().expect("m is a string").to_string();
+    let s = signed["s"].as_str().expect("s is a string").to_string();
+
+    let verified = run_probe(&json!({"op": "verify", "pub": pub_key, "m": m, "s": s}));
+    assert_eq!(
+        verified["ok"], json!(true),
+        "gun.js REJECTED a BEAM signature -- Direction A parity is broken. probe said: {verified}"
+    );
+    assert_eq!(
+        verified["raw"], payload,
+        "gun.js verified but returned different data than BEAM signed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Direction B -- gun.js signs, BEAM verifies
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_b_gun_signs_beam_verifies() {
+    // Key material from BEAM -- so this also proves gun accepts BEAM's key
+    // encoding, which is the other half of key-format parity.
+    let pair = generate_pair().await.expect("BEAM pair");
+
+    // ⚠️ THE PAYLOAD IS DELIBERATELY **NOT** ALPHABETICAL IN INSERTION ORDER.
+    //
+    // This test previously used `{"alpha","zeta","list"}`, which is alphabetical
+    // already -- and it passed for the WRONG REASON. `serde_json`'s `Value` is a
+    // `BTreeMap` here (the crate does NOT enable `preserve_order`), so the
+    // payload is alphabetised on the Rust side before it is ever serialised into
+    // the probe request. A payload whose insertion order already equals its
+    // sorted order therefore cannot distinguish "the probe returns the bytes Gun
+    // signed" from "the probe returns insertion order".
+    //
+    // `{"zeta","alpha","list"}` can. If the probe ever regresses to
+    // `JSON.stringify`, `m_text` comes back in insertion order and this
+    // verification fails.
+    let payload = json!({"zeta": 2, "alpha": 1, "list": ["x", "y"]});
+    let signed = run_probe(&json!({
+        "op": "sign",
+        "pub": pair.pub_key,
+        "priv": pair.priv_key,
+        "payload": {"kind": "object", "value": payload},
+    }));
+
+    let m_text = signed["m_text"].as_str().expect("probe m_text");
+    let s = signed["s"].as_str().expect("probe s");
+
+    // Pin the mechanism, so a change in Gun's stringifier is a named failure
+    // rather than a mysterious signature mismatch.
+    assert_eq!(
+        m_text, r#"{"alpha":1,"list":["x","y"],"zeta":2}"#,
+        "probe no longer returns Gun's SORTED signed bytes -- see the module doc"
+    );
+
+    let verified = verify_sync_raw(m_text, s, &pair.pub_key)
+        .expect("BEAM REJECTED a gun.js signature -- Direction B parity is broken");
+    assert_eq!(verified, payload, "BEAM verified but returned different data");
+}
+
+// ---------------------------------------------------------------------------
+// Direction C -- certificates, both ways, using the BLOCK shape
+// ---------------------------------------------------------------------------
+
+/// The block-shaped certificate policy in **BEAM's** vocabulary.
+///
+/// `sea::certify` takes a policy already keyed by the certificate's own field
+/// names (`r`, `w`, `rb`, `wb`) and copies them into the cert verbatim.
+///
+/// Carries all four block/policy pairs so the certificate exercises the full
+/// `{c,e,r,w,rb,wb}` body rather than a shallow `{c,w}` pair. ⚠️ CORRECTED
+/// 2026-11-28: this doc used to claim gun transmits `{c,e,r,w,rb,wb}` (insertion
+/// order) while serde_json produces `{c,e,r,rb,w,wb}` (alphabetical) — MEASURED
+/// FALSE. `gun/sea/sha256.js` routes a non-string through `shim.stringify`,
+/// which `gun/lib/ison.js` overrides with a DEEP KEY-SORTING stringifier, so
+/// Gun also signs the alphabetical form. Both sides sort; the risk was never
+/// real. The block shape is still used because a richer body exercises more
+/// fields. The original (incorrect) rationale read: a shallow `{c,w}`
+/// certificate sorts identically on both sides and would pass while production
+/// fails.
+fn beam_block_policy() -> Value {
+    json!({
+        "r": "shared/read",
+        "w": "shared/write",
+        "rb": "blocked/read",
+        "wb": "blocked/write",
+    })
+}
+
+/// The same certificate expressed in **gun.js's INPUT** vocabulary.
+///
+/// `SEA.certify` reads `policy.read` / `policy.write` and `opt.block.read` /
+/// `opt.block.write`, then emits them as `r` / `w` / `rb` / `wb`. Passing
+/// `{r,w}` as the input policy makes gun print "No policy found." and return
+/// `undefined` -- a silent failure, not an error, so getting these names wrong
+/// looks like a crash rather than a typo.
+fn gun_certify_request(pub_key: &str, priv_key: &str) -> Value {
+    json!({
+        "op": "certify",
+        "pub": pub_key,
+        "priv": priv_key,
+        "certificants": ["*"],
+        "policy": {"read": "shared/read", "write": "shared/write"},
+        "opt": {
+            "expiry": FAR_FUTURE_MS,
+            "block": {"read": "blocked/read", "write": "blocked/write"},
+        },
+    })
+}
+
+/// Far-future expiry, in ms since epoch, so `check_expiry` never fires.
+const FAR_FUTURE_MS: f64 = 4_102_444_800_000.0; // 2100-01-01
+
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_c1_beam_certifies_gun_verifies() {
+    let (pub_key, priv_key) = gun_pair();
+    let pair = signing_pair(&pub_key, &priv_key);
+
+    let mut policy = beam_block_policy();
+    policy["e"] = json!(FAR_FUTURE_MS);
+
+    let cert = certify(&["*".to_string()], Some(&policy), &pair)
+        .await
+        .expect("BEAM certify");
+    let m = cert["m"].as_str().expect("cert m is a string").to_string();
+    let s = cert["s"].as_str().expect("cert s is a string").to_string();
+
+    let verified = run_probe(&json!({"op": "verify", "pub": pub_key, "m": m, "s": s}));
+    assert_eq!(
+        verified["ok"], json!(true),
+        "gun.js REJECTED a BEAM block-shaped certificate -- Direction C1 broken. probe: {verified}"
+    );
+    // gun returns the parsed certificate object; assert the payload survived.
+    assert_eq!(verified["raw"]["w"], json!("shared/write"));
+    assert_eq!(verified["raw"]["rb"], json!("blocked/read"));
+    assert_eq!(verified["raw"]["wb"], json!("blocked/write"));
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_c2_gun_certifies_beam_verifies() {
+    let pair = generate_pair().await.expect("BEAM pair");
+
+    let signed = run_probe(&gun_certify_request(&pair.pub_key, &pair.priv_key));
+
+    let m_text = signed["m_text"].as_str().expect("probe m_text");
+    let s = signed["s"].as_str().expect("probe s");
+
+    // The raw path verifies the EXACT received bytes. Anything that re-serialises
+    // would reorder the keys and this would fail for every real certificate.
+    // The raw path verifies the EXACT received bytes.
+    let verified = match verify_certificate_raw(m_text, s, &pair.pub_key) {
+        Ok(v) => v,
+        Err(e) => panic!(
+            "BEAM REJECTED a real gun.js block certificate -- Direction C2 broken: {e:?}\n\
+             m_text={m_text}\n\
+             s={s}\n\
+             pub={}",
+            pair.pub_key
+        ),
+    };
+
+    assert_eq!(verified["w"], json!("shared/write"), "write policy lost");
+    assert_eq!(verified["rb"], json!("blocked/read"), "read block lost");
+    assert_eq!(verified["wb"], json!("blocked/write"), "write block lost");
+    // gun collapses a SINGLE-element `c` array to the bare string, measured
+    // 2026-11-28 against v0.2020.1241: `["*"]` on input becomes `"*"` on the
+    // wire. Asserting the array here would fail for a reason that is not a
+    // BEAM defect, so pin the measured shape and say why.
+    assert_eq!(
+        verified["c"],
+        json!("*"),
+        "certificants changed (gun collapses a 1-element array to a bare string)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Direction D -- adversarial: both sides must reject the same bad inputs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_d_forged_signature_rejected_by_both() {
+    let pair = generate_pair().await.expect("BEAM pair");
+    let payload = json!({"msg": "forgery check"});
+
+    // A genuine gun signature over this payload, then one byte flipped.
+    let signed = run_probe(&json!({
+        "op": "sign",
+        "pub": pair.pub_key,
+        "priv": pair.priv_key,
+        "payload": {"kind": "object", "value": payload},
+    }));
+    let m_text = signed["m_text"].as_str().expect("m_text").to_string();
+    let good_s = signed["s"].as_str().expect("s").to_string();
+    let forged_s = forge_signature(&good_s);
+
+    // Control: the unmutated signature verifies on BOTH sides. Without this the
+    // test could pass by rejecting everything.
+    assert!(
+        verify_sync_raw(&m_text, &good_s, &pair.pub_key).is_ok(),
+        "control failed: BEAM rejects its own genuine signature"
+    );
+    let control = run_probe(&json!({"op": "verify", "pub": pair.pub_key, "m": serde_json::from_str::<Value>(&m_text).unwrap(), "s": good_s}));
+    assert_eq!(control["ok"], json!(true), "control failed: gun rejects a genuine signature");
+
+    // BEAM must reject the forged one.
+    assert!(
+        verify_sync_raw(&m_text, &forged_s, &pair.pub_key).is_err(),
+        "BEAM ACCEPTED a forged signature -- the verifier is not checking"
+    );
+    // gun must reject the same forged signature.
+    let node_forged = run_probe(&json!({
+        "op": "verify",
+        "pub": pair.pub_key,
+        "m": serde_json::from_str::<Value>(&m_text).unwrap(),
+        "s": forged_s,
+    }));
+    assert_eq!(
+        node_forged["ok"], json!(false),
+        "gun.js ACCEPTED a forged signature"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_d_single_hash_signature_rejected_by_both() {
+    let pair = generate_pair().await.expect("BEAM pair");
+    let payload = json!({"msg": "single hash must not pass"});
+
+    // Signed over SHA256(m) once instead of Gun's SHA256(SHA256(m)).
+    let single = run_probe(&json!({
+        "op": "sign_single_hash",
+        "pub": pair.pub_key,
+        "priv": pair.priv_key,
+        "payload": {"kind": "object", "value": payload},
+    }));
+    let m_text = single["m_text"].as_str().expect("m_text").to_string();
+    let s = single["s"].as_str().expect("s").to_string();
+
+    // BEAM rejects it -- proving BEAM pre-hashes (i.e. the double-hash change
+    // is real, not a comment).
+    assert!(
+        verify_sync_raw(&m_text, &s, &pair.pub_key).is_err(),
+        "BEAM ACCEPTED a single-hash signature -- the double-hash is not implemented"
+    );
+    // And gun rejects it too, which proves BOTH sides agree on the shape: the
+    // change is symmetric rather than one-sided.
+    let node = run_probe(&json!({
+        "op": "verify",
+        "pub": pair.pub_key,
+        "m": serde_json::from_str::<Value>(&m_text).unwrap(),
+        "s": s,
+    }));
+    assert_eq!(
+        node["ok"], json!(false),
+        "gun.js ACCEPTED a single-hash signature -- surprising; re-measure the hash depth"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_d_reordered_cert_m_rejected_by_beam() {
+    // Proves `RawValue`/the raw-bytes verifier is load-bearing: a real gun
+    // certificate verifies over its transmitted bytes and fails over a
+    // re-serialisation that reorders the keys.
+    let pair = generate_pair().await.expect("BEAM pair");
+    let signed = run_probe(&gun_certify_request(&pair.pub_key, &pair.priv_key));
+    let m_text = signed["m_text"].as_str().expect("m_text").to_string();
+    let s = signed["s"].as_str().expect("s").to_string();
+
+    // The transmitted bytes verify.
+    assert!(
+        verify_certificate_raw(&m_text, &s, &pair.pub_key).is_ok(),
+        "control failed: BEAM rejects a genuine gun certificate over its own bytes"
+    );
+
+    // ⚠️ MEASURED 2026-11-28, and it FALSIFIED this test's original premise.
+    //
+    // The assumption was that gun transmits `m` in insertion order
+    // (`{c,e,r,w,rb,wb}`) while serde_json alphabetises (`{c,e,r,rb,w,wb}`), so a
+    // re-serialisation would reorder the keys and prove the raw verifier is
+    // load-bearing.
+    //
+    // It does not. `gun/sea/certify.js` does build the object in insertion
+    // order, but it then hands it to `SEA.sign`, which does
+    // `S.parse(data)` -> `sha(json)` -> and `gun/sea/sha256.js` routes a
+    // non-string through `shim.stringify`, which `gun/lib/ison.js` overrides
+    // with a DEEP KEY-SORTING stringifier. So the bytes gun signs are ALREADY
+    // alphabetical, and `serde_json`'s output is byte-identical to them.
+    //
+    // The consequence is worth stating plainly because it is the opposite of the
+    // worry: the two implementations agree BECAUSE both sort, not by luck. Any
+    // *other* reordering (the wire carrying some third order) would still be
+    // rejected -- which is what the two assertions below prove instead.
+    let parsed: Value = serde_json::from_str(&m_text).expect("cert m parses");
+    let reserialised = serde_json::to_string(&parsed).expect("re-serialize");
+    assert_eq!(
+        m_text, reserialised,
+        "gun's signed bytes are NOT alphabetical -- the deep-sort mechanism \
+         documented above has changed, so re-derive the parity argument before \
+         trusting the rest of this harness"
+    );
+
+    // A genuinely DIFFERENT byte order must still be rejected.
+    //
+    // ⚠️ Building it through `serde_json` is impossible here: this crate does
+    // NOT enable `preserve_order`, so `Value::Object` IS a `BTreeMap` and any
+    // insertion order is discarded before serialisation. (Measured — the first
+    // attempt at this test reversed the keys in a `Map` and got byte-identical
+    // output back, which is exactly the inert-fixture shape.) The bytes are
+    // therefore assembled by hand, reversing the top-level key order. That is a
+    // real divergence from what `shim.stringify` can produce.
+    let obj = parsed.as_object().expect("cert m is an object");
+    let mut parts: Vec<String> = obj
+        .iter()
+        .map(|(k, v)| format!("{}:{}", json!(k), v))
+        .collect();
+    parts.reverse();
+    let reordered = format!("{{{}}}", parts.join(","));
+    assert_ne!(
+        m_text, reordered,
+        "fixture is INERT: hand-reversed key order produced the same text"
+    );
+    assert!(
+        verify_certificate_raw(&reordered, &s, &pair.pub_key).is_err(),
+        "BEAM ACCEPTED a certificate over bytes it was not signed for -- the raw \
+         verifier is not verifying the received bytes"
+    );
+}
