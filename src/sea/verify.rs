@@ -80,10 +80,11 @@ use std::convert::TryInto;
 /// a crypto error with a misleading message. We assert exactly 64 bytes
 /// (`r || s` for P-256) and return [`SeaError::VerificationFailed`] otherwise.
 fn decode_signature(s_b64: &str) -> Result<[u8; 64], SeaError> {
-    let bytes = BASE64_STANDARD
-        .decode(s_b64)
-        .or_else(|_| BASE64_URL_SAFE_NO_PAD.decode(s_b64))
-        .map_err(|_| SeaError::VerificationFailed)?;
+    // One decoder for the whole `sea` module -- `decode_lenient` tries the
+    // standard alphabet then falls back to url-safe unpadded. Gun writes
+    // signatures in the standard alphabet, but documents signed before that
+    // was established used url-safe, and both must keep verifying.
+    let bytes = super::b64::decode_lenient(s_b64).map_err(|_| SeaError::VerificationFailed)?;
 
     if bytes.len() != 64 {
         return Err(SeaError::VerificationFailed);

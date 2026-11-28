@@ -4,6 +4,7 @@
 //! Provides create/auth/leave/recall using BEAM's graph persistence
 
 use super::encrypt::{aes_gcm_decrypt, aes_gcm_encrypt, decode_field, derive_aes_key_legacy};
+use super::work::{encode_proof_legacy, work_bytes, work_bytes_legacy};
 use super::{
     KeyPair, SeaError, SessionState, SessionStorage, User, WorkOptions, certify, decrypt,
     decrypt_symmetric, encrypt, encrypt_symmetric, generate_pair, is_pubkey_certified, secret,
@@ -85,13 +86,44 @@ impl User {
         };
 
         let proof_input = format!("{}{}", alias, pass);
-        let proof = work(
+        // Derive ONCE and encode twice: PBKDF2 at 100 000 iterations is the
+        // expensive part, and the two candidate proofs differ only in base64
+        // alphabet. Gun's SEA.work emits standard padded; records written
+        // before 2026-11-28 stored the url-safe unpadded form, and since only
+        // the salt is persisted the encoding cannot be recovered from the
+        // record — so both must be tried.
+        let raw_key = work_bytes(
             proof_input.as_bytes(),
             Some(&salt_decoded),
             WorkOptions::default(),
         )
         .await?;
-        let decrypted = decrypt_pass(encrypted_auth, &proof).await?;
+        let gun_proof = BASE64_STANDARD.encode(&raw_key);
+        let decrypted = match decrypt_pass(encrypted_auth, &gun_proof).await {
+            Ok(v) => v,
+            Err(_) => {
+                // Pre-2026-11-28 records differ in TWO ways, and they must be
+                // undone TOGETHER: the proof was url-safe unpadded, and the
+                // salt was fed to PBKDF2 as raw bytes rather than Latin-1 ->
+                // UTF-8. Mixing the new derivation with the old alphabet (or
+                // vice versa) yields a third, wrong key, so this branch pairs
+                // them deliberately.
+                //
+                // Falling back is safe because AES-GCM authenticates: a wrong
+                // key fails the tag check and can never produce plausible
+                // garbage, so this cannot silently accept corrupt data.
+                let legacy_key = work_bytes_legacy(
+                    proof_input.as_bytes(),
+                    &salt_decoded,
+                    WorkOptions::default(),
+                )
+                .await?;
+                let legacy_proof = encode_proof_legacy(&legacy_key);
+                decrypt_pass(encrypted_auth, &legacy_proof)
+                    .await
+                    .map_err(|_| SeaError::AuthFailed)?
+            }
+        };
 
         let pair = KeyPair {
             pub_key: decrypted

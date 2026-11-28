@@ -923,6 +923,56 @@ async fn direction_f3_shared_secret_interops_both_ways() {
     assert_eq!(out["raw"], payload);
 }
 
+/// Direction F6 — the passphrase KDF (`SEA.work`) produces gun's exact string.
+///
+/// This is the *fourth* alphabet site and the most dangerous one, because its
+/// output is not merely stored — it is used as the AES passphrase for the auth
+/// blob, so an alphabet difference changes the key. Gun encodes with
+/// `Buffer.from(result,'binary').toString('base64')`: standard, padded.
+///
+/// Same salt, same input, same options; the strings must be identical
+/// character for character. A 512-bit PBKDF2 output is 88 chars and the chance
+/// it contains no `+` or `/` is tiny, so this is a strong assertion rather than
+/// a lucky one -- but it is still compared against the value gun actually
+/// returns, not against BEAM's own expectation.
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_f6_work_kdf_matches_gun() {
+    use base64::prelude::*;
+    use beam::sea::{work, WorkOptions};
+
+    // Fixed salt so both sides derive from identical input.
+    let salt: [u8; 9] = [0x00, 0x7f, 0x80, 0xff, 0x41, 0x42, 0x43, 0x44, 0x45];
+    let data = "aliaspassword";
+
+    let gun = run_probe(&json!({
+        "op": "work",
+        "data": data,
+        "salt_b64": BASE64_STANDARD.encode(salt),
+        "opt": {"name": "PBKDF2"},
+    }));
+    let gun_work = gun["work"].as_str().expect("gun work string");
+
+    let beam_work = work(data.as_bytes(), Some(&salt), WorkOptions::default())
+        .await
+        .expect("BEAM work");
+
+    assert_eq!(
+        beam_work, gun_work,
+        "SEA.work disagrees with gun -- the passphrase that keys the auth blob \
+         would differ, so no passphrase-protected record could interop"
+    );
+    // And pin the shape explicitly, so a regression names the cause.
+    assert!(
+        gun_work.ends_with('='),
+        "gun's work output is padded: {gun_work}"
+    );
+    assert!(
+        !gun_work.contains('-') && !gun_work.contains('_'),
+        "gun's work output is standard-alphabet: {gun_work}"
+    );
+}
+
 /// Direction F4 — REGRESSION: a BEAM envelope in the OLD url-safe alphabet is
 /// still accepted by BEAM's own decoder.
 ///

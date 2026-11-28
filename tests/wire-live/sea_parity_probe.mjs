@@ -16,6 +16,7 @@
  *   encrypt          -> { ct, iv, s }   (SEA.encrypt; optional `key` = DH string)
  *   decrypt          -> { ok, raw }     (SEA.decrypt over a supplied envelope)
  *   secret           -> { secret }      (SEA.secret(other_epub, pair) -> DH b64url)
+ *   work             -> { work }        (SEA.work -> derived key, STANDARD padded b64)
  *
  * ## The encrypt/decrypt ops and WHY they exist
  *
@@ -138,6 +139,19 @@ try {
         Object.assign({ raw: 1 }, req.opt || {}),
       );
       out = { pub: req.pub, m: env.m, m_text: await envelopeText(env.m), s: env.s };
+      break;
+    }
+    case 'work': {
+      // SEA.work(data, salt, {name}) -> the derived key/proof as a string.
+      // gun encodes it with Buffer.toString('base64') => STANDARD PADDED.
+      // `salt_b64` is decoded to raw bytes here: SEA.work's `salt` is a
+      // binary string in gun, and passing `null` makes it fall into the
+      // callback branch of sea.js, so a salt must always be supplied explicitly.
+      const opts = Object.assign({ name: 'PBKDF2' }, req.opt || {});
+      const salt = req.salt_b64
+        ? Buffer.from(req.salt_b64, 'base64').toString('binary')
+        : undefined;
+      out = { work: await SEA.work(req.data, salt, opts) };
       break;
     }
     case 'secret': {
