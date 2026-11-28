@@ -21,7 +21,10 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 web-time = "0.2"
 serde = { version =  "1.0", features = ["derive"] }
-serde_json = "1.0.64"
+# `raw_value` lets a caller recover the EXACT bytes of an envelope's `m`
+# after parsing — required for Gun.js signature parity, since ECDSA covers
+# bytes and serde_json re-serialises objects in alphabetical key order.
+serde_json = { version = "1.0.64", features = ["raw_value"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 rand = "0.9"
 futures-util = "0.3.21"

@@ -222,9 +222,25 @@ pub async fn sign(data: &JsonValue, pair: &KeyPair) -> Result<JsonValue, SeaErro
     sign::sign(data, pair).await
 }
 
-/// Verify a signature synchronously (for use from message.rs)
+/// Verify a signature synchronously (for use from message.rs).
+///
+/// ⚠️ Prefer [`verify_sync_raw`] for anything received from a peer: this entry
+/// point only has the *parsed* envelope, so when `m` is a JSON object the signed
+/// bytes are gone and it can only re-serialise — which reorders keys and
+/// rejects genuine Gun.js certificates. See [`verify::verify_sync`].
 pub fn verify_sync(signed_data: &JsonValue, pub_key: &str) -> Result<JsonValue, SeaError> {
     verify::verify_sync(signed_data, pub_key)
+}
+
+/// Verify a Gun.js SEA envelope over the **exact bytes** of `m`.
+///
+/// `m_json` is the literal text of the envelope's `m`, which may be a JSON
+/// object (Gun's certificate shape) or a quoted JSON string. This is the
+/// faithful verifier — ECDSA covers bytes, and only `m_json` supplies them.
+///
+/// See [`verify::verify_sync_raw`] for the full contract.
+pub fn verify_sync_raw(m_json: &str, s_b64: &str, pub_key: &str) -> Result<JsonValue, SeaError> {
+    verify::verify_sync_raw(m_json, s_b64, pub_key)
 }
 
 /// Verify a signature (async wrapper for backwards compat)
