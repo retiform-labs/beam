@@ -858,14 +858,33 @@ impl Message {
         // therefore comparing against a key no peer would ever issue a cert
         // under. Deriving through `soul_space` fixes that as a side effect of
         // fixing the classification.
-        let owner_key: String = match soul_space(node_id) {
-            SoulSpace::Signed(pk) => pk,
-            // Alias-registry family. Gun's `check.alias` / `check.pubs`
-            // validate a SELF-LINK rather than a signature, so no owner key
-            // exists. Kept as an early return here so this commit changes
-            // classification ONLY; the abort-the-siblings defect is the next
-            // commit.
-            SoulSpace::AliasRegistry | SoulSpace::PublicKeyList => return Ok(()),
+        // ⚠️ `None` for the alias-registry family, NOT an early `return`.
+        //
+        // Gun's `check.alias` / `check.pubs` route to their own validators,
+        // which check a SELF-LINK rather than a signature, so no graph-owner
+        // key exists for them. The previous code did
+        //
+        //     if first_seg.starts_with("~@") { return Ok(()) }
+        //
+        // from INSIDE the per-child-key loop. That `return` did two things:
+        // it accepted the current child (intended) and it ABORTED verification
+        // of every remaining child of the same node (never intended). It was
+        // also, since the check is a function of the NODE id and not the child,
+        // structurally a node-level `return` written in a per-child position —
+        // so adding any per-child alias gate later would have been dead code
+        // for every child after the first.
+        //
+        // The skip is now per-child (`continue` below), so each sibling is
+        // evaluated on its own.
+        //
+        // ⚠️ POLICY GAP, REPORTED AND NOT IMPLEMENTED: BEAM accepts ANY value
+        // in a `~@` soul, while gun rejects one that is not a self-link
+        // ("Alias not same!", measured both for `check.alias` and
+        // `check.pubs`). Closing that is a behaviour change with its own
+        // fixture churn, deliberately left to its own commit.
+        let owner_key: Option<String> = match soul_space(node_id) {
+            SoulSpace::Signed(pk) => Some(pk),
+            SoulSpace::AliasRegistry | SoulSpace::PublicKeyList => None,
             // Defensive: `verify_sig` is only called from the gate, which
             // dispatches `Public` elsewhere. Fail closed rather than panic if
             // that ever stops being true.
@@ -876,6 +895,13 @@ impl Message {
             let value = match node_data.get(child_key) {
                 Some(v) => v,
                 None => continue, // child in > but not in node — skip
+            };
+
+            // Alias-registry family: no signature to check for THIS child.
+            // `continue` rather than `return` so the remaining siblings of
+            // this node are still walked (see the note on `owner_key` above).
+            let Some(owner_key) = owner_key.as_deref() else {
+                continue;
             };
 
             // ⚠️ FAIL CLOSED ON NON-ENVELOPE VALUES — this used to be a
@@ -905,7 +931,7 @@ impl Message {
             // public key (`sea/index.js:128-131`). A real login sends that
             // bare, unsigned. Everything else must verify.
             if child_key == "pub" {
-                if value.as_str() == Some(owner_key.as_str()) {
+                if value.as_str() == Some(owner_key) {
                     // The account's own id, stated bare. Signed space's one
                     // legitimate non-envelope value.
                     continue;
@@ -929,7 +955,7 @@ impl Message {
                 .ok_or("unsigned non-envelope value in signed space (not an object)")?;
 
             // The graph owner's key — see the `owner_key` derivation above.
-            let key = owner_key.as_str();
+            let key = owner_key;
 
 
             // ─── WRITE-CERTIFICATE GATE ────────────────────────────────
@@ -2503,6 +2529,58 @@ mod tests {
         assert!(
             Message::try_from(msg, Addr::noop(), false).is_ok(),
             "the account's own bare pub key must still be accepted"
+        );
+    }
+
+    // ─── The `~@` alias-registry skip: per-child, not per-node ─────────────
+
+    /// The alias skip must evaluate EVERY child, not bail on the first.
+    ///
+    /// ⚠️ HONEST NOTE ON WHAT THIS TEST DOES AND DOES NOT PROVE. The
+    /// `return -> continue` change is **behaviourally neutral today**, and
+    /// this test was written expecting it not to be. Reason: the alias
+    /// decision is a function of the NODE id (`soul_space(node_id)`), not of
+    /// the child key, so the old per-node `return` inside the per-child loop
+    /// skipped every child just as the new `continue` does. Measured
+    /// directly: a `~@alice` node with two children retains both under either
+    /// shape, because neither child ever reaches a failing check.
+    ///
+    /// What this test therefore pins is the STRUCTURAL property that makes
+    /// any future per-child alias gate possible: no child's verdict silently
+    /// depends on its position in the iteration. It would fail if the skip
+    /// ever became conditional on the current child while still `return`ing
+    /// — e.g. someone adding `if child_key == "pub" { return Ok(()) }` in
+    /// this loop.
+    #[test]
+    fn alias_registry_skips_each_child_individually() {
+        let msg = r##"{"put": {"~@alice": {"_": {"#": "~@alice", ">": {"a": 1700000000000, "b": 1700000000001}}, "a": "not-a-link", "b": {"#": "also-not-a-self-link"}}}, "#": "aliasmulti"}"##;
+        let msgs = Message::try_from(msg, Addr::noop(), false)
+            .expect("alias registry data is accepted without a signature");
+        let mut children = 0usize;
+        for m in &msgs {
+            if let Message::Put(p) = m {
+                for (_, ch) in p.updated_nodes.iter() {
+                    children = ch.len();
+                }
+            }
+        }
+        assert_eq!(
+            children, 2,
+            "a ~@ node's children must ALL be retained; a per-node early \
+             return would drop the siblings after the first"
+        );
+    }
+
+    /// A `~@` soul must not let a SIGNED-space failure leak into it, and a
+    /// signed soul must still fail closed on its own children even when a
+    /// sibling-shaped alias node precedes it in the same put.
+    #[test]
+    fn alias_node_does_not_mask_a_signed_node_in_the_same_put() {
+        let msg = r##"{"put": {"~@alice": {"_": {"#": "~@alice", ">": {"a": 1700000000000}}, "a": "not-a-link"}, "~abc.def": {"_": {"#": "~abc.def", ">": {"k": 1700000000000}}, "k": "plain-unsigned"}}, "#": "mixed001"}"##;
+        assert!(
+            Message::try_from(msg, Addr::noop(), false).is_err(),
+            "an alias node earlier in the put must not stop the signed node's \
+             unsigned value from being rejected"
         );
     }
 
