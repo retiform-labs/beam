@@ -552,6 +552,160 @@ pub enum Message {
     },
 }
 
+// ─── Signed-space classification: a faithful port of gun's `SEA.opt.pub` ──
+//
+// Gun's rule for "does this soul belong to a public key's graph?" is NOT
+// "does the soul start with `~`". Verbatim, `gun/sea/index.js:205-216`:
+//
+//     var pubcut = /[^\w_-]/; // anything not alphanumeric or _ -
+//     SEA.opt.pub = function(s){
+//       if(!s){ return }
+//       s = s.split('~');
+//       if(!s || !(s = s[1])){ return }
+//       s = s.split(pubcut).slice(0,2);
+//       if(!s || 2 != s.length){ return }
+//       if('@' === (s[0]||'')[0]){ return }
+//       s = s.slice(0,2).join('.');
+//       return s;
+//     }
+//
+// Three consequences that BEAM did not implement, all MEASURED against
+// gun v0.2020.1241 rather than inferred:
+//
+//   1. The test is ANY `~` in the soul, not the FIRST CHARACTER.
+//      `abc~def.ghi` is signed space claiming `def.ghi`; BEAM called it
+//      public space and never verified it. Under the production default
+//      `allow_public_space: true` (src/node.rs:129) an unsigned put there
+//      was ACCEPTED — an authentication bypass.
+//   2. The segment after the first `~` must yield EXACTLY TWO dot-joined
+//      parts. `abc~def` (no dot) is therefore NOT signed space, and
+//      `abc~def.g.extra` claims only `def.g` (the tail is discarded).
+//   3. The `'@' === s[0][0]` guard is DEAD CODE in gun and is ported
+//      verbatim-but-inert below: `@` is itself a `pubcut` character, so
+//      `s[0]` can never begin with it. Gun handles the `~@` alias
+//      registry by ROUTING (`sea/index.js:51-56`), before this function
+//      is ever called. See `SoulSpace` for how BEAM distinguishes them.
+//
+// `\w` in JS is `[A-Za-z0-9_]`, so `pubcut` is any byte that is not
+// alphanumeric, `_`, or `-`.
+
+/// The public key a soul claims, per gun's `SEA.opt.pub`.
+///
+/// Returns `Some(pubkey)` when the soul is signed space, `None` otherwise.
+/// The pubkey is the first two `pubcut`-delimited parts of the segment after
+/// the FIRST `~`, dot-joined.
+///
+/// This is byte-for-byte the semantics of gun v0.2020.1241's
+/// `SEA.opt.pub`, which is why the unit table in this module's tests is
+/// transcribed from a real measurement of that function rather than reasoned
+/// about. `tests/sea_cross_impl_parity.rs` asserts the two agree, directly.
+///
+/// NOT a `~@` classifier: gun dispatches `~@` before calling this, and the
+/// `'@'` guard inside it is unreachable. Use [`soul_space`] for the full
+/// dispatch, and **do not** call this function to decide whether a `~@`
+/// soul is signed space.
+pub fn claimed_pubkey(soul: &str) -> Option<String> {
+    // `if(!s){ return }` — empty soul claims nothing.
+    if soul.is_empty() {
+        return None;
+    }
+    // `s = s.split('~'); if(!s || !(s = s[1])){ return }`
+    //
+    // `.nth(1)` on the split iterator is `s[1]`: the segment after the FIRST
+    // `~`. `"~~a.b"` yields `"~a.b"` here, which then fails the two-part
+    // test below — matching gun, which measured `undefined` on it.
+    let after_tilde = soul.split('~').nth(1)?;
+    if after_tilde.is_empty() {
+        return None;
+    }
+    // `s = s.split(pubcut).slice(0,2)`
+    //
+    // `split` in JS produces up to the first two parts the caller keeps;
+    // `.take(2)` is the same slice for our purposes because we only need to
+    // know whether at least two parts exist and what they are.
+    let parts: Vec<&str> = after_tilde
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .take(2)
+        .collect();
+    // `if(!s || 2 != s.length){ return }`
+    if parts.len() != 2 {
+        return None;
+    }
+    // `if('@' === (s[0]||'')[0]){ return }` — ported verbatim.
+    //
+    // UNREACHABLE, exactly as in gun: `@` is a `pubcut` character, so it can
+    // never survive the split above and `parts[0]` can never start with it.
+    // Kept so the port is line-for-line auditable against the source; a
+    // reader comparing the two functions sees no missing branch.
+    if parts[0].starts_with('@') {
+        return None;
+    }
+    // `s = s.slice(0,2).join('.')`
+    //
+    // An empty first part is NOT filtered here because gun does not filter
+    // it: measured `"~.abc"` -> `".abc"` and `"~@alias"` -> `".alias"`.
+    Some(format!("{}.{}", parts[0], parts[1]))
+}
+
+/// Which verification regime a soul falls under.
+///
+/// Gun's dispatch order (`gun/sea/index.js:51-66`) is the authority:
+///
+/// ```text
+/// soul == "~@"                    -> check.alias   (validate self-link)
+/// soul[0..2] == "~@"              -> check.pubs    (validate self-link)
+/// SEA.opt.pub(soul) is truthy     -> check.pub     (signature + cert)
+/// soul contains '#'               -> check.hash    (hash preimage)
+/// otherwise                       -> check.any
+/// ```
+///
+/// BEAM models the signature-bearing case ([`SoulSpace::Signed`]) and the
+/// alias-registry cases ([`SoulSpace::AliasRegistry`] /
+/// [`SoulSpace::PublicKeyList`]) as distinct variants because they need
+/// different gates. The remaining gun branches (`#` content-addressing and
+/// plain public space) are modelled as [`SoulSpace::Public`], which is where
+/// BEAM's `allow_public_space` policy applies.
+///
+/// ⚠️ The FIRST `~@` test is on the EXACT soul `"~@"`, not a prefix; the
+/// second is a prefix test. That asymmetry is gun's, and it is load-bearing:
+/// `"~@"` alone is the alias index node, `"~@alice"` is one alias's public
+/// key list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoulSpace {
+    /// `soul == "~@"` — the alias index. Gun's `check.alias`.
+    AliasRegistry,
+    /// `soul` starts with `"~@"` (and is not exactly `"~@"`) — an alias's
+    /// public-key list. Gun's `check.pubs`.
+    PublicKeyList,
+    /// `SEA.opt.pub(soul)` claims a public key — a user graph. Gun's
+    /// `check.pub`. The `String` is the claimed pubkey.
+    Signed(String),
+    /// Neither of the above. Gun routes to `check.hash` when the soul
+    /// contains `#`, else `check.any`; BEAM applies `allow_public_space`
+    /// here.
+    Public,
+}
+
+/// Classify a soul using gun's own dispatch order.
+///
+/// This is the ONE place the "is this soul signed space?" question is
+/// answered for the incoming-put gate. It is deliberately a pure function of
+/// the soul string: gun's decision is too (its alias checks read the *value*,
+/// but the *routing* is soul-only), so the gate needs no I/O and no store
+/// read.
+pub fn soul_space(soul: &str) -> SoulSpace {
+    if soul == "~@" {
+        return SoulSpace::AliasRegistry;
+    }
+    if soul.starts_with("~@") {
+        return SoulSpace::PublicKeyList;
+    }
+    match claimed_pubkey(soul) {
+        Some(pk) => SoulSpace::Signed(pk),
+        None => SoulSpace::Public,
+    }
+}
+
 impl Message {
     /// Serializes to Gun.js wire format into a reusable buffer.
     ///
@@ -694,39 +848,88 @@ impl Message {
             None => return Ok(()),
         };
 
+        // The graph owner's claimed key, derived exactly as gun derives it
+        // (`SEA.opt.pub` -> `claimed_pubkey`), computed ONCE per node.
+        //
+        // ⚠️ The previous code was `&first_seg[1..]` — "drop the first byte".
+        // For the soul `abc~def.ghi` that yields `bc~def.ghi`: NOT the owner
+        // key. Every write-certificate comparison downstream of it (the cert
+        // is verified against the graph owner, never the putter) was
+        // therefore comparing against a key no peer would ever issue a cert
+        // under. Deriving through `soul_space` fixes that as a side effect of
+        // fixing the classification.
+        let owner_key: String = match soul_space(node_id) {
+            SoulSpace::Signed(pk) => pk,
+            // Alias-registry family. Gun's `check.alias` / `check.pubs`
+            // validate a SELF-LINK rather than a signature, so no owner key
+            // exists. Kept as an early return here so this commit changes
+            // classification ONLY; the abort-the-siblings defect is the next
+            // commit.
+            SoulSpace::AliasRegistry | SoulSpace::PublicKeyList => return Ok(()),
+            // Defensive: `verify_sig` is only called from the gate, which
+            // dispatches `Public` elsewhere. Fail closed rather than panic if
+            // that ever stops being true.
+            SoulSpace::Public => return Err("verify_sig called for public space"),
+        };
+
         for (child_key, timestamp) in timestamps.iter() {
             let value = match node_data.get(child_key) {
                 Some(v) => v,
                 None => continue, // child in > but not in node — skip
             };
 
-            // Skip non-string values — these are Links ({"#":"soul"}) or
-            // numeric/boolean metadata, not signed data. Gun.js only
-            // verifies string values that contain SEA envelopes.
-            let text = match value.as_str() {
-                Some(s) => s,
-                None => continue,
-            };
+            // ⚠️ FAIL CLOSED ON NON-ENVELOPE VALUES — this used to be a
+            // `continue`, and that `continue` was the SECOND half of the
+            // authentication bypass.
+            //
+            // Reclassifying the soul (the gate above) only routes
+            // `abc~<victimpub>` into `verify_sig`. If `verify_sig` then skips
+            // every value that is not a SEA envelope, the write is still
+            // accepted and the bypass survives the "fix". Measured directly:
+            // with only the classification changed, BEAM accepted
+            // `{"put":{"~abc.def":{…,"k":"plain-unsigned"}}, …}` even at
+            // `allow_public_space=false` — i.e. in TRUE signed space, not just
+            // the content-tilde case.
+            //
+            // Gun rejects all of it (`sea/index.js:184`, `no("Unverified
+            // data.")`). MEASURED against v0.2020.1241, in signed space:
+            //
+            //   plain string   -> "Unverified data."
+            //   link {#:…}     -> "Unverified data."
+            //   number 42      -> "Unverified data."
+            //   key != "pub"   -> "Unverified data."
+            //
+            // with exactly ONE exception, also measured, which is why the
+            // `pub` arm below exists: gun's `check.pub` short-circuits when
+            // the child key is `pub` and the value IS the node's own claimed
+            // public key (`sea/index.js:128-131`). A real login sends that
+            // bare, unsigned. Everything else must verify.
+            if child_key == "pub" {
+                if value.as_str() == Some(owner_key.as_str()) {
+                    // The account's own id, stated bare. Signed space's one
+                    // legitimate non-envelope value.
+                    continue;
+                }
+                // A mismatched `pub` is rejected by gun with its own message
+                // ("Account not same!") — measured. Same verdict, and the
+                // distinct message keeps the failure legible.
+                return Err("account key does not match the graph owner");
+            }
 
-            // Skip values that aren't JSON objects — only SEA envelopes
-            // need verification. Plain strings and numbers pass through.
-            let json: JsonValue = match serde_json::from_str(text) {
-                Ok(j) => j,
-                Err(_) => continue,
-            };
-            let signature_obj = match json.as_object() {
-                Some(obj) => obj,
-                None => continue,
-            };
+            // From here a value MUST be a verifiable envelope. Any shape that
+            // is not one is a signed-space write we cannot authenticate.
+            let text = value
+                .as_str()
+                .ok_or("unsigned non-envelope value in signed space (link or scalar)")?;
 
-            // Extract public key from node_id (e.g. "~pub_key.sin/child")
-            let first_seg = node_id.split("/").next().unwrap();
-            let key = if first_seg.starts_with("~@") {
-                // Alias registry — unsigned public lookup, skip signature verification
-                return Ok(());
-            } else {
-                &first_seg[1..] // strip ~ prefix
-            };
+            let json: JsonValue = serde_json::from_str(text)
+                .map_err(|_| "unsigned non-envelope value in signed space (unparseable)")?;
+            let signature_obj = json
+                .as_object()
+                .ok_or("unsigned non-envelope value in signed space (not an object)")?;
+
+            // The graph owner's key — see the `owner_key` derivation above.
+            let key = owner_key.as_str();
 
 
             // ─── WRITE-CERTIFICATE GATE ────────────────────────────────
@@ -975,10 +1178,41 @@ impl Message {
                 .and_then(|t| t.as_object())
                 .unwrap_or(&empty_map);
 
+            // ─── SIGNED-SPACE GATE ──────────────────────────────────────
+            //
+            // Which regime this soul falls under is decided by [`soul_space`],
+            // a faithful port of gun's `SEA.opt.pub` and its dispatch order.
+            //
+            // ⚠️ THIS WAS `first_letter == '~'` AND THAT WAS AN
+            // AUTHENTICATION BYPASS. Gun's test is ANY `~` in the soul, not
+            // the first character: it splits on `~` and takes segment [1].
+            // So `abc~<victimpub>` is signed space to every gun peer, while
+            // BEAM classified it as public space and never verified a byte of
+            // it. Under the production default `allow_public_space: true`
+            // (src/node.rs:129) an unsigned put there was ACCEPTED — an
+            // attacker could mint `abc~<victimpub>` and write data a gun peer
+            // refuses. Measured both directions; see
+            // `tests/sea_cross_impl_parity.rs::soul_prefix_*`.
+            //
+            // BLAST RADIUS, and it is bounded by construction: this path
+            // validates INCOMING WIRE MESSAGES (`Message::try_from` ->
+            // `from_put_obj`, reached from every transport adapter). It does
+            // NOT re-verify data already on disk on read. So the change
+            // affects what new puts are accepted, not what already exists.
             let mut is_public_space = true;
-            if let Some(first_letter) = node_id.chars().next() {
-                if first_letter == '~' {
-                    // signed data
+            match soul_space(node_id) {
+                // Gun routes these to `check.alias` / `check.pubs`, which
+                // VALIDATE a self-link rather than requiring a signature.
+                // That gate is TASK 2 (documented divergence, not this
+                // commit); for now they behave as before.
+                SoulSpace::AliasRegistry | SoulSpace::PublicKeyList => {
+                    if let Err(e) = Self::verify_sig(node_id, node_data) {
+                        error!("invalid sig: {} for msg {}", e, json_str);
+                        return Err(e);
+                    }
+                    is_public_space = false;
+                }
+                SoulSpace::Signed(_pk) => {
                     if let Err(e) = Self::verify_sig(node_id, node_data) {
                         error!("invalid sig: {} for msg {}", e, json_str);
                         return Err(e);
@@ -986,6 +1220,7 @@ impl Message {
                     is_public_space = false;
                     debug!("valid sig");
                 }
+                SoulSpace::Public => {}
             }
 
             let mut children = Children::default();
