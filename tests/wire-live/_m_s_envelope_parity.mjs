@@ -60,6 +60,25 @@
 // Gun's wire ingress drops a duplicate `#` before any signature work, which
 // once made an earlier attempt reject its own unchanged control.
 //
+// ⚠️ WHAT THIS PROBE DOES **NOT** COVER, measured rather than assumed
+//
+// The §8.19 `>`-canonicalisation defect is NOT exercised here. Falsified
+// 2026-11-29: reintroducing the defect (rendering an integral state as
+// `1764331200000.0` instead of gun's `1764331200000`) left all seven rows
+// passing. The reason is that this probe mints its signature over a PREIMAGE
+// STRING, while gun's located-envelope path rebuilds `m` as an OBJECT and
+// verifies `sha(json.m)` — so the two disagree about which bytes are hashed and
+// the signature fails to verify for a reason unrelated to `>` rendering. The
+// `.0` defect is covered instead by the Rust cross-impl leg,
+// `tests/sea_cross_impl_parity.rs::direction_f1_gun_accepts_beam_located_envelope`,
+// which drives real BEAM frames through gun and WAS measured to go red with the
+// canonicalisation reverted while a gun-signed control stayed green.
+//
+// The probe's own discrimination was falsified in the other direction:
+// signing the control for a different child key than the one it is written at
+// turns C1 red and prints "CONTROL FAILED — NO RESULT", exit 1. So `record()`
+// is not inert; it simply measures a different property.
+//
 // RUN:  cd tests/wire-live && node _m_s_envelope_parity.mjs
 // ═══════════════════════════════════════════════════════════════════════════
 import http from 'http';
