@@ -208,8 +208,25 @@ Why all fifteen existing adversarial shapes missed this: every one carries an
 invalid or absent signature and rejects at *verification*. **A valid signature
 over the wrong claims was never tried.** A shape census is not a semantics census.
 
-Found by a hostile review shard briefed to attack the new tests rather than
-review them. See `docs/gun-parity-divergences.md` §8.20.
+**The class was wider than the first fix.** A second hostile review found that
+*three* surfaces independently decide which field is the payload, and only one had
+been hardened. `sea::user::verify_trust` resolved it by its own rule and had no
+guard at all; `sea::user::accept_grant` agreed only by coincidence of arm order.
+Both are guarded now. They cannot share the helper — it parses the payload, while
+`verify_trust` needs the inner bytes verbatim because re-serialising reorders keys
+and would invalidate every certificate — so **agreement is tested rather than
+inherited.**
+
+That test gap mattered more than any single surface: nothing held the gate and a
+reader to the same input, so each was proven self-consistent against its own
+fixture and both stood green. `tests/envelope_pair_agreement.rs` matches over all
+four (gate, reader) outcome pairs and is **falsified in both directions
+separately** — remove the reader guard and it reports the gate refusing while the
+reader delivers the attacker's payload; remove the gate guard and it reports the
+gate accepting what the reader rejects.
+
+Found by hostile review shards briefed to attack the work rather than review it.
+See `docs/gun-parity-divergences.md` §8.20.
 
 #### Security — FIXED: integral-state writes signed a `>` that no Gun peer could verify
 

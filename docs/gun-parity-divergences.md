@@ -1322,3 +1322,22 @@ fixture cannot test this arm at all. The first version of the test failed with
 `unsigned non-envelope value in signed space (link or scalar)` — a correct refusal
 for a different reason. The test now puts the child on the root soul so exactly
 one arm is under test.
+
+**§8.20 addendum — THE CLASS WAS NOT CLOSED BY THE FIRST FIX (2026-11-29, second hostile review).**
+
+The fix above closed the `unwrap_envelope` + `verify_sig` pair. A second hostile shard, briefed to attack *that fix*, correctly found that the DEFECT SHAPE survived elsewhere: **three surfaces independently decide which field is the payload**, and only one of them had been hardened.
+
+| surface | rule after the first fix | on `{":", "~", "m"}` |
+|---|---|---|
+| `sea::unwrap_envelope` | ambiguity → `Err`; `:` arm requires `~` | `Err` |
+| `Message::verify_sig` | ambiguity → `Err` before any arm | `Err` |
+| `sea::user::verify_trust` | `(Some(:), None)` unwraps, else pass-through | **whole outer object** — silently ignored `:` |
+| `sea::user::accept_grant` | `:`&&`~` first | returned `:` (agreed by coincidence) |
+
+`verify_trust` was the live gap. It hands the whole outer object to `TrustEnv`, which reads `m` — so a frame carrying both fields would be verified against one and read from the other. **Unreachable today because the ingest gate refuses the shape**, which is consistency-by-gate rather than consistency-by-construction. The ingest guard exists precisely so that a narrowed gate tomorrow does not turn that inconsistency into a data loss, so the two readers are now guarded too.
+
+**Why `verify_trust` cannot simply call the shared helper, and the duplication is therefore load-bearing:** `unwrap_envelope` PARSES the payload into a `JsonValue`; `verify_trust` needs the inner bytes to reach `verify_certificate_raw` exactly as signed, and re-serialising reorders keys (`serde_json` uses a `BTreeMap` without `preserve_order`) and would invalidate every existing certificate. **Three surfaces exist because three callers need three different payload representations** — parse, verbatim bytes, and raw. Consolidation is not available; agreement must be tested instead.
+
+**The test gap that mattered more than any single surface:** there was no test holding the gate and a reader to the SAME INPUT. Each surface was proven self-consistent against its own fixture — the builder/parser failure mode, both halves green. `tests/envelope_pair_agreement.rs` closes it with a match over all four (gate, reader) outcome pairs, so a gate that accepts what the reader rejects fails, and a reader that accepts what the gate rejects fails. **Falsified in both directions, separately:** removing the reader guard → `SPLIT: the gate refused … but the reader delivered {"ct":"ATTACKER"} · removing the gate guard → `SPLIT: the gate ACCEPTED … but the reader refused it`. A one-directional test would have been half a test.
+
+**One honest limitation recorded rather than smoothed:** `verify_trust`'s new guard is **unreachable from ingest** (the gate refuses first), so the existing behavioural tests cannot exercise it. It is guarded for the future, not proven by an attack today.

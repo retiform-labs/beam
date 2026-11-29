@@ -686,10 +686,30 @@ pub async fn verify_trust(
     //
     // A legacy value (written before location binding) is the bare `{m,s}`, so
     // both shapes must parse. Detected by shape, not by try/retry.
+    //
+    // ⚠️ WHY THIS DOES NOT CALL `sea::unwrap_envelope`: that helper PARSES the
+    // payload and hands back a `JsonValue`. Here the inner bytes must reach
+    // `verify_certificate_raw` EXACTLY as the authority signed them, and
+    // re-serialising a parsed value reorders keys (serde_json uses a BTreeMap
+    // without `preserve_order`) and would invalidate every certificate. So the
+    // duplication is load-bearing, not neglect — which is exactly why the
+    // ambiguity guard has to exist in both places rather than being inherited.
+    // The pair test in `tests/envelope_pair_agreement.rs` holds the two in
+    // agreement on the property that matters: same input, same payload.
     let cert_text = {
         let outer: JsonValue =
             serde_json::from_str(&cert_text).map_err(|_| SeaError::VerificationFailed)?;
         match (outer.get(":"), outer.get("m")) {
+            // ⚠️ AMBIGUITY IS REFUSED HERE TOO. This is the THIRD surface that
+            // decides which field is the payload, and it decided by its own
+            // rule: `(Some(:), None)` unwraps, anything else passes the whole
+            // object through. A frame carrying BOTH fields therefore handed the
+            // entire outer object to `TrustEnv`, which reads `m` — silently
+            // ignoring the `:` sibling. The gate refuses that shape today, so
+            // this is unreachable from ingest; it is latent, and the point of
+            // the ingest guard is that the next narrowed gate does not turn a
+            // reader inconsistency into a data loss.
+            (Some(_), Some(_)) => return Err(SeaError::VerificationFailed),
             // Location envelope wrapping the cert envelope: re-serialise the
             // INNER object. Lossless here because the inner object is the cert
             // envelope itself, whose own `m` is a string and stays byte-exact.
@@ -732,6 +752,20 @@ pub async fn accept_grant(
 
     let outer: JsonValue = serde_json::from_str(&enc_text)
         .map_err(|e| SeaError::Decryption(format!("bad grant json: {}", e)))?;
+
+    // ⚠️ THIRD SURFACE THAT PICKS A PAYLOAD FIELD — refused consistently.
+    //
+    // This site orders old-format FIRST (`:` && `~`), which happens to agree
+    // with the ingest gate's precedence. That agreement is currently a
+    // coincidence of two independent rules, not a construction. The gate now
+    // refuses `m` + `:` outright, so state it here too: three surfaces deciding
+    // is the defect shape, and the only durable fix is each one refusing the
+    // ambiguous input rather than each one happening to prefer the same field.
+    if outer.get("m").is_some() && outer.get(":").is_some() {
+        return Err(SeaError::Decryption(
+            "ambiguous grant envelope: carries both `m` and `:`".into(),
+        ));
+    }
 
     let enc_json = if outer.get(":").is_some() && outer.get("~").is_some() {
         // Old-format envelope — what `put_signed` writes and what a real Gun
