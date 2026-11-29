@@ -655,6 +655,65 @@ mod tests {
         );
     }
 
+    /// `unwrap_envelope` recovers the payload from all THREE shapes a read path
+    /// can encounter, and returns anything else unchanged.
+    ///
+    /// This is a plan obligation that had no test at all: the helper existed,
+    /// `sea::user` called it, and nothing proved it discriminated. A read that
+    /// silently hands the caller an envelope instead of a payload is a break
+    /// with no error, on data that only just started being written — which is
+    /// exactly the failure the helper was extracted to prevent.
+    #[test]
+    fn unwrap_envelope_handles_all_three_shapes() {
+        // 1. New format `{m,s}`: `m` carries the payload as JSON TEXT.
+        let payload = json!({ "ct": "CIPHER", "iv": "nonce" });
+        let new_fmt = json!({ "m": payload.to_string(), "s": "SIGNATURE" }).to_string();
+        assert_eq!(
+            unwrap_envelope(&new_fmt).unwrap(),
+            payload,
+            "new-format `{{m,s}}` must yield the parsed payload, not the envelope"
+        );
+
+        // 2. Old format `{':','~'}`: the payload IS the `:` field.
+        let old_fmt = json!({ ":": payload.clone(), "~": "SIGNATURE" }).to_string();
+        assert_eq!(
+            unwrap_envelope(&old_fmt).unwrap(),
+            payload,
+            "old-format `{{':','~'}}` must yield the `:` field"
+        );
+
+        // 3. Anything else is returned UNCHANGED — the pre-signature and plain
+        //    user-data cases. This arm is what keeps the helper safe to call on
+        //    every read rather than only on values known to be envelopes.
+        let plain = json!({ "hello": "world", "n": 7 }).to_string();
+        assert_eq!(
+            unwrap_envelope(&plain).unwrap(),
+            json!({ "hello": "world", "n": 7 }),
+            "a non-envelope object must be returned unchanged"
+        );
+        let scalar = json!("just a string").to_string();
+        assert_eq!(
+            unwrap_envelope(&scalar).unwrap(),
+            json!("just a string"),
+            "a bare JSON scalar must be returned unchanged"
+        );
+
+        // 4. ERROR paths — a claimed envelope whose payload cannot be recovered
+        //    must be `Err`, never a silent fallback to the outer object. A
+        //    fallback here would hand the caller `{m: 42, s: …}` and the read
+        //    would proceed on garbage.
+        let bad_m = json!({ "m": 42, "s": "SIG" }).to_string();
+        assert!(
+            unwrap_envelope(&bad_m).is_err(),
+            "an `m` that is not a string is malformed data, not old data"
+        );
+        let unparseable_m = json!({ "m": "not json at all", "s": "SIG" }).to_string();
+        assert!(
+            unwrap_envelope(&unparseable_m).is_err(),
+            "`m` that is not parseable JSON is malformed data"
+        );
+    }
+
     /// End-to-end in-process: `sign_value_at` at an integral state produces an
     /// envelope whose signature verifies over the CANONICAL preimage.
     #[tokio::test]

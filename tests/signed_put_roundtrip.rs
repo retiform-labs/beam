@@ -124,6 +124,115 @@ async fn signed_put_frame_passes_the_inbound_gate() {
     );
 }
 
+/// A FULL DEPTH-3 put — three signed hops, TWO ancestor links — through the
+/// real inbound gate.
+///
+/// The depth-2 test above proves the shape for a single ancestor. This one
+/// proves the CHAIN: `~pub` -> `~pub/a` -> `~pub/a/b` -> the leaf at
+/// `~pub/a/b/c`. Two ladder steps is where an off-by-one in path derivation
+/// would hide, and it is the depth the plan named as an obligation.
+///
+/// Nothing here is derived from `Node::put_signed`'s internals: every envelope
+/// is built by `sign_value_at` at the location it will travel to, so the test
+/// asserts the same contract the writer must satisfy.
+#[tokio::test]
+async fn signed_put_frame_passes_the_inbound_gate_at_depth_3() {
+    let pair = sea::generate_pair().await.unwrap();
+    let root = format!("~{}", pair.pub_key);
+    let lvl1 = format!("{}/a", root);
+    let lvl2 = format!("{}/a/b", root);
+    let state = 1_700_000_000_000.0_f64;
+
+    let link_text = |target: String, at_soul: &str, key: &str, st: f64| {
+        let payload = json!({ "#": target });
+        let pair = pair.clone();
+        let at_soul = at_soul.to_string();
+        let key = key.to_string();
+        async move {
+            match sea::sign_value_at(&payload, &pair, &at_soul, &key, st)
+                .await
+                .unwrap()
+            {
+                Value::Text(t) => t,
+                other => panic!("sign_value_at must produce Value::Text, got {other:?}"),
+            }
+        }
+    };
+
+    // Two ancestor links, each signed AT the soul it is emitted on.
+    let a_link = link_text(lvl1.clone(), &root, "a", state).await;
+    let b_link = link_text(lvl2.clone(), &lvl1, "b", state).await;
+
+    // The leaf, signed at its parent soul under the final path segment.
+    let leaf_payload = json!({ "ct": "CIPHER", "iv": "nonce", "s": "salt" });
+    let leaf_text = match sea::sign_value_at(&leaf_payload, &pair, &lvl2, "c", state)
+        .await
+        .unwrap()
+    {
+        Value::Text(t) => t,
+        other => panic!("sign_value_at must produce Value::Text, got {other:?}"),
+    };
+
+    // EVERY ancestor must carry a signed envelope whose payload is the link.
+    // A bare `{"#": …}` anywhere in this ladder is the R2 defect.
+    for (name, text, expected) in [
+        ("a", &a_link, &lvl1),
+        ("b", &b_link, &lvl2),
+    ] {
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert!(
+            parsed.get(":").is_some() && parsed.get("~").is_some(),
+            "ancestor `{name}` must be a signed envelope {{':','~'}}, not a bare link; got {text}"
+        );
+        assert_eq!(
+            parsed[":"],
+            json!({ "#": expected }),
+            "ancestor `{name}` payload must BE the link object"
+        );
+    }
+
+    let frame = json!({
+        "put": {
+            root.clone(): {
+                "_": { "#": root, ">": { "a": state } },
+                "a": a_link,
+            },
+            lvl1.clone(): {
+                "_": { "#": lvl1, ">": { "b": state } },
+                "b": b_link,
+            },
+            lvl2.clone(): {
+                "_": { "#": lvl2, ">": { "c": state } },
+                "c": leaf_text,
+            },
+        },
+        "#": "signed-put-depth-3"
+    });
+    let wire = serde_json::to_string(&frame).unwrap();
+
+    let result = Message::try_from(&wire, Addr::noop(), false);
+    assert!(
+        result.is_ok(),
+        "a fully signed depth-3 put must pass the inbound gate at \
+         allow_public_space=false; got {:?}",
+        result.err()
+    );
+
+    let msgs = result.unwrap();
+    let put = match &msgs[0] {
+        Message::Put(p) => p,
+        other => panic!("expected a Put, got {other:?}"),
+    };
+    // All THREE souls must survive the gate, or a hop was silently dropped.
+    for soul in [&root, &lvl1, &lvl2] {
+        assert!(
+            put.updated_nodes.contains_key(soul),
+            "soul `{soul}` was dropped by the gate — a signed depth-3 ladder \
+             must carry all three hops"
+        );
+    }
+}
+
 /// An UNSIGNED ancestor link must still be refused.
 ///
 /// This is the inverse of the fix and the guard against "admit same-graph
@@ -465,5 +574,117 @@ async fn real_user_grant_frame_passes_the_inbound_gate() {
         unsigned_links.is_empty(),
         "found BARE ancestor links in the emitted frames; the gate refuses these \
          (R2) and every Gun peer does too.\n{unsigned_links:#?}"
+    );
+}
+
+/// THE WRITER PRODUCES A VALID DEPTH-3 LADDER — proven through the real
+/// `put_signed` chain, not by hand-building envelopes.
+///
+/// The depth-3 gate test above proves the INBOUND GATE accepts a signed ladder
+/// someone constructed by hand. That is necessary and not sufficient: it says
+/// nothing about whether the production writer EMITS one. This test drives
+/// `node.get("a").get("b").put_signed(...)` — the exact chain a caller writes —
+/// into a spy adapter, captures the real `Put::to_string` bytes, and feeds those
+/// bytes to the production gate.
+///
+/// The distinction is `built_is_a_claim_about_a_layer_name_the_layer`: a
+/// mechanism that exists and is uncalled is indistinguishable, from inside a
+/// green suite, from a mechanism that works. The first version of this test
+/// called `put_signed_json` on a FLAT node, emitted no ancestor at all, and
+/// failed on its own "saw an envelope" assertion — which is the assertion
+/// earning its keep.
+#[tokio::test]
+async fn put_signed_emits_a_depth_3_ladder_the_gate_accepts() {
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let spy = SpyStorage {
+        captured: captured.clone(),
+    };
+
+    let mut node = beam::Node::new_with_config(
+        Default::default(),
+        vec![Box::new(spy) as Box<dyn Actor>],
+        vec![],
+    );
+
+    let alice = sea::User::create("depth3_alice", "pw", &mut node)
+        .await
+        .expect("create alice");
+    let pair = alice.pair();
+
+    captured.lock().unwrap().clear(); // only the depth-3 write matters
+
+    // THE REAL CALLER PATH: address the user's OWN graph first (`~<pub>`),
+    // then walk two levels. A bare `node.get("a")` lands in PUBLIC space and is
+    // refused — which is what the first version of this test discovered, and it
+    // is why the soul path matters as much as the depth.
+    let user_root = format!("~{}", pair.pub_key);
+    node.get(&user_root)
+        .get("a")
+        .get("b")
+        .put_signed(Value::Text("LEAF".into()), &pair)
+        .await
+        .expect("depth-3 put must not error");
+
+    let frames = captured.lock().unwrap().clone();
+    assert!(
+        !frames.is_empty(),
+        "put_signed must emit at least one frame; an empty capture means the \
+         spy never saw a Put and this test measured nothing"
+    );
+
+    // The writer's OWN bytes must pass the production gate. A single refusal
+    // is the R1/R2 regression.
+    let mut checked = 0usize;
+    for wire in &frames {
+        match Message::try_from(wire, Addr::noop(), false) {
+            Ok(_) => checked += 1,
+            Err(e) => panic!(
+                "put_signed emitted a frame the inbound gate REFUSES: {e}\n\
+                 frame: {wire}"
+            ),
+        }
+    }
+    assert_eq!(
+        checked,
+        frames.len(),
+        "every captured frame must have been checked"
+    );
+
+    // The ladder must be built the way the plan requires: ancestor links appear
+    // as signed ENVELOPES, never as bare `{"#": ...}`. This is the R2 defect
+    // stated as an assertion.
+    let mut saw_envelope = false;
+    let mut bare_links: Vec<String> = Vec::new();
+    for wire in &frames {
+        let parsed: serde_json::Value = serde_json::from_str(wire).unwrap();
+        let Some(put) = parsed.get("put") else { continue };
+        for (soul, node_val) in put.as_object().unwrap() {
+            let Some(children) = node_val.as_object() else {
+                continue;
+            };
+            for (key, child) in children {
+                if key == "_" {
+                    continue;
+                }
+                if let Some(text) = child.as_str() {
+                    if let Ok(inner) = serde_json::from_str::<serde_json::Value>(text) {
+                        if inner.get(":").is_some() && inner.get("~").is_some() {
+                            saw_envelope = true;
+                        }
+                    }
+                } else if child.get("#").is_some() {
+                    bare_links.push(format!("{soul}/{key} = {child}"));
+                }
+            }
+        }
+    }
+    assert!(
+        bare_links.is_empty(),
+        "the writer emitted BARE links (the R2 defect): {bare_links:?}"
+    );
+    assert!(
+        saw_envelope,
+        "the writer must emit at least one signed `{{':','~'}}` envelope; a run \
+         with none means the depth-3 chain produced no ancestor hop at all"
     );
 }
