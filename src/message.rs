@@ -680,9 +680,17 @@ pub enum SoulSpace {
     /// `SEA.opt.pub(soul)` claims a public key — a user graph. Gun's
     /// `check.pub`. The `String` is the claimed pubkey.
     Signed(String),
-    /// Neither of the above. Gun routes to `check.hash` when the soul
-    /// contains `#`, else `check.any`; BEAM applies `allow_public_space`
-    /// here.
+    /// The soul contains `#` but claims no public key — content-addressed
+    /// immutable data. Gun's `check.hash`, which VERIFIES the value's SHA-256
+    /// against the key's `#` suffix before accepting.
+    ///
+    /// This is NOT a signature check and confers no authorisation: anyone can
+    /// compute a hash of arbitrary content. It is an INTEGRITY gate, so it is
+    /// orthogonal to `allow_public_space` — both apply.
+    ContentAddressed,
+    /// Neither of the above — plain public space. Gun's `check.any`, which
+    /// imposes no metadata, value or signature requirement. BEAM applies
+    /// `allow_public_space` here.
     Public,
 }
 
@@ -700,10 +708,17 @@ pub fn soul_space(soul: &str) -> SoulSpace {
     if soul.starts_with("~@") {
         return SoulSpace::PublicKeyList;
     }
-    match claimed_pubkey(soul) {
-        Some(pk) => SoulSpace::Signed(pk),
-        None => SoulSpace::Public,
+    if let Some(pk) = claimed_pubkey(soul) {
+        return SoulSpace::Signed(pk);
     }
+    // `if(0 <= soul.indexOf('#'))` — gun's FIFTH branch, and it sits AFTER
+    // the `SEA.opt.pub` test (`sea/index.js:57-60`), so a soul that is both
+    // signed and hash-bearing is signed space. Measured: a `~pub#x` soul put
+    // is refused `"Unverified data."`, i.e. `check.pub` ran, not `check.hash`.
+    if soul.contains('#') {
+        return SoulSpace::ContentAddressed;
+    }
+    SoulSpace::Public
 }
 
 impl Message {
@@ -954,8 +969,12 @@ impl Message {
             SoulSpace::Signed(pk) => Some(pk),
             SoulSpace::AliasRegistry | SoulSpace::PublicKeyList => None,
             // Defensive: `verify_sig` is only called from the gate, which
-            // dispatches `Public` elsewhere. Fail closed rather than panic if
-            // that ever stops being true.
+            // dispatches these elsewhere. Fail closed rather than panic if
+            // that ever stops being true. A content-addressed soul carries no
+            // signature to verify — its gate is `verify_content_hash`.
+            SoulSpace::ContentAddressed => {
+                return Err("verify_sig called for content-addressed space");
+            }
             SoulSpace::Public => return Err("verify_sig called for public space"),
         };
 
@@ -1297,6 +1316,170 @@ impl Message {
         Ok(())
     }
 
+    /// ECMAScript `String(f64)` — the exact number formatting gun's
+    /// `SEA.work` hashes.
+    ///
+    /// Rust's `f64::to_string` and JS's `String(n)` agree for ordinary
+    /// magnitudes but DIVERGE at the extremes: `1e21` renders as
+    /// `"1000000000000000000000"` in Rust and `"1e+21"` in JS; `1e-7` as
+    /// `"0.0000001"` vs `"1e-7"`. Using `to_string` here would compute a
+    /// different digest than the sender for those values and FALSE-REJECT
+    /// legitimate gun traffic — strictly worse than the hole being closed.
+    ///
+    /// This implements ECMA-262 §7.1.12.1 (the Number::toString algorithm)
+    /// over Rust's shortest-round-trip `{:e}` digits. Verified against node
+    /// 22.22.2 for 18 boundary values including `1e21`, `5e-324`, `-0`,
+    /// `1e-7`, `1e-6`, `1e20`, and `f64::MAX`; see
+    /// `js_number_string_matches_ecmascript`.
+    fn js_number_string(x: f64) -> String {
+        if x.is_nan() {
+            return "NaN".to_string();
+        }
+        if x.is_infinite() {
+            return if x > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+        }
+        // ECMA: both +0 and -0 stringify to "0".
+        if x == 0.0 {
+            return "0".to_string();
+        }
+        let neg = x < 0.0;
+        let a = x.abs();
+        // Shortest round-trip significand + decimal exponent.
+        let sci = format!("{:e}", a);
+        let (mant, exp) = match sci.split_once('e') {
+            Some(v) => v,
+            None => return x.to_string(), // unreachable; `{:e}` always emits `e`
+        };
+        let exp: i32 = match exp.parse() {
+            Ok(v) => v,
+            Err(_) => return x.to_string(),
+        };
+        let digits: String = mant.chars().filter(|c| *c != '.').collect();
+        if digits.is_empty() {
+            return x.to_string();
+        }
+        let k = digits.len() as i32;
+        let n = exp + 1;
+        let body = if k <= n && n <= 21 {
+            // Integer with trailing zeros: 42 -> "42", 1e20 -> "1" + 20 zeros.
+            format!("{}{}", digits, "0".repeat((n - k) as usize))
+        } else if 0 < n && n <= 21 {
+            // Decimal point inside the digits: 1.5, 123.456.
+            format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+        } else if -6 < n && n <= 0 {
+            // Leading "0." plus zeros: 0.1, 0.000001.
+            format!("0.{}{}", "0".repeat((-n) as usize), digits)
+        } else {
+            // Exponential form, e.g. 1e+21, 1e-7, 1.2345e+300.
+            let e = n - 1;
+            let sign = if e >= 0 { '+' } else { '-' };
+            if k == 1 {
+                format!("{}e{}{}", digits, sign, e.abs())
+            } else {
+                format!("{}.{}e{}{}", &digits[..1], &digits[1..], sign, e.abs())
+            }
+        };
+        if neg { format!("-{}", body) } else { body }
+    }
+
+    /// The byte string gun's `SEA.work` feeds to SHA-256 for a given value.
+    ///
+    /// Measured against gun v0.2020.1241 rather than read: strings hash their
+    /// RAW content (no surrounding quotes), numbers/booleans/null hash their
+    /// `String()` form, and objects/arrays hash their `JSON.stringify` form.
+    fn content_hash_input(value: &Value) -> String {
+        match value {
+            // A string's preimage is its raw content, NOT the JSON-quoted form.
+            // Measured: `"hello-content"` on the wire hashes as
+            // `sha256("hello-content")`, while `sha256("\"hello-content\"")`
+            // is REFUSED by gun's `check.hash`.
+            Value::Text(t) => t.clone(),
+            Value::Number(n) => Self::js_number_string(*n),
+            Value::Bit(b) => b.to_string(),
+            Value::Null => "null".to_string(),
+            // A soul relation is a JSON object on the wire: {"#":soul}.
+            Value::Link(soul) => json!({ "#": soul }).to_string(),
+        }
+    }
+
+    /// Verify one content-addressed child against the hash carried by its key.
+    ///
+    /// Gun's `check.hash` (`sea/index.js:60-69`) computes `SEA.work(val)` —
+    /// SHA-256, base64 — and compares it to the LAST `#`-delimited segment of
+    /// the key. It ALSO accepts the same digest in hex, converting the key's
+    /// suffix to bytes and then base64 before comparing (`hexToBase64`).
+    /// Both branches are measured: a base64 suffix and a hex suffix are each
+    /// ACCEPTED when they encode the value's digest, and a wrong digest in
+    /// either is REJECTED with `"Data hash not same as hash!"`.
+    ///
+    /// This is an INTEGRITY check, not an authorisation check: any peer can
+    /// compute a digest of arbitrary content. It therefore does NOT consult
+    /// `allow_public_space`; the two gates are orthogonal and both apply.
+    fn verify_content_hash(
+        node_id: &str,
+        child_key: &str,
+        value: &Value,
+    ) -> Result<(), &'static str> {
+        use sha2::{Digest, Sha256};
+
+        // `key.split('#').slice(-1)[0]` — the segment after the LAST `#`.
+        let claimed = match child_key.rsplit('#').next() {
+            Some(v) => v,
+            None => return Err("content-addressed key carries no hash"),
+        };
+        if claimed.is_empty() {
+            return Err("content-addressed key carries an empty hash");
+        }
+
+        let input = Self::content_hash_input(value);
+        let digest = Sha256::digest(input.as_bytes());
+        let b64 = BASE64_STANDARD.encode(digest);
+
+        if claimed == b64 {
+            return Ok(());
+        }
+        // Gun's hex fallback: interpret the claimed suffix as hex, then
+        // re-encode those bytes as base64 and compare to the computed digest.
+        if let Some(decoded) = Self::decode_hex(claimed) {
+            if decoded.len() == digest.len() && BASE64_STANDARD.encode(&decoded) == b64 {
+                return Ok(());
+            }
+        }
+
+        debug!(
+            "content hash mismatch on soul {} child {} (claimed {}, computed {})",
+            node_id, child_key, claimed, b64
+        );
+        Err("Data hash not same as hash!")
+    }
+
+    /// Minimal strict hex decoder — gun's `hexToBase64` equivalent.
+    ///
+    /// Strict rather than lenient: an odd length or any non-hex character
+    /// returns `None` so the caller falls through to the base64 comparison
+    /// instead of silently decoding a truncated digest.
+    fn decode_hex(s: &str) -> Option<Vec<u8>> {
+        if s.is_empty() || s.len() % 2 != 0 {
+            return None;
+        }
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        let nibble = |c: u8| -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            }
+        };
+        for pair in bytes.chunks(2) {
+            let hi = nibble(pair[0])?;
+            let lo = nibble(pair[1])?;
+            out.push((hi << 4) | lo);
+        }
+        Some(out)
+    }
+
     fn from_put_obj(
         json: &JsonValue,
         json_str: &str,
@@ -1394,7 +1577,11 @@ impl Message {
                     is_public_space = false;
                     debug!("valid sig");
                 }
-                SoulSpace::Public => {}
+                // Content-addressed souls carry no signature — they are
+                // UNSIGNED public space that happens to be hash-gated. Leave
+                // `is_public_space` true so `allow_public_space` applies to
+                // them exactly as it does to any other public write.
+                SoulSpace::Public | SoulSpace::ContentAddressed => {}
             }
 
             let mut children = Children::default();
@@ -1418,16 +1605,38 @@ impl Message {
                     }
                 };
 
-                if node_id == "#" {
-                    // Content-hash addressed data. Gun.js relays these
-                    // without verification at the transport layer — hash
-                    // verification belongs at the storage layer. We skip
-                    // the check here so relay nodes can forward content-
-                    // addressed data they don't need to validate.
-                    // (Previous code compared BASE64_STANDARD.encode(hash) against
-                    // a hex-encoded child key — a format mismatch that
-                    // rejected all client audit log entries.)
-                } else if is_public_space && !allow_public_space {
+                // ── CONTENT-ADDRESSED CHILDREN: TWO ORTHOGONAL GATES ──
+                //
+                // A soul containing `#` is gun's fifth dispatch branch
+                // (`check.hash`, `sea/index.js:60-69`). It is gated on two
+                // independent axes and BOTH apply:
+                //
+                //  1. INTEGRITY — the value's SHA-256 must equal the hash
+                //     carried by the child key. This is NOT authorisation:
+                //     any peer can hash arbitrary content, so passing it
+                //     proves only that the bytes are what the key claims.
+                //  2. AUTHORISATION — a content-addressed soul is unsigned
+                //     public space, so `allow_public_space` governs it too.
+                //
+                // ⚠️ THE PREVIOUS CODE SKIPPED BOTH, justified by a comment
+                // claiming "Gun.js relays these without verification at the
+                // transport layer". MEASURED FALSE against v0.2020.1241: a
+                // wrong hash is refused `"Data hash not same as hash!"`, and a
+                // key carrying NO hash at all is refused the same way. That
+                // same comment's parenthetical records that an earlier
+                // attempt was abandoned over a base64-vs-hex mismatch rather
+                // than fixed — this closes it properly, accepting both forms.
+                //
+                // Skipping the authorisation half was worse: it let an
+                // unsigned write land in a node configured to refuse ALL
+                // public-space writes, provided the writer computed any
+                // well-formed hash. See `c6` in
+                // `tests/adversarial_shard_probe.rs`, red until this landed.
+                if matches!(soul_space(node_id), SoulSpace::ContentAddressed) {
+                    Self::verify_content_hash(node_id, child_key, &value)?;
+                }
+
+                if is_public_space && !allow_public_space {
                     return Err("public space writes not allowed (allow_public_space == false)");
                 }
 
@@ -1683,6 +1892,16 @@ mod tests {
         assert!(res.is_err());
     }
 
+    /// A content-addressed child whose key carries the value's REAL hash is
+    /// accepted.
+    ///
+    /// ⚠️ The `allow_public_space` argument is `true` HERE ON PURPOSE. A `#`
+    /// soul is UNSIGNED public space, so that flag governs it — this test
+    /// exercises the INTEGRITY gate (does the hash match?), not the
+    /// authorisation gate. It previously passed `false`, which only worked
+    /// because the old code skipped the public-space check for `#` souls
+    /// entirely (the c6 bypass). Asserting the hash property at `true` keeps
+    /// the test's actual intent and stops it silently depending on a hole.
     #[test]
     fn valid_content_addressed_data() {
         Message::try_from(r##"
@@ -1702,7 +1921,7 @@ mod tests {
             "#": "yvd2vk4338i"
           }
         ]
-        "##, Addr::noop(), false).unwrap();
+        "##, Addr::noop(), true).unwrap();
     }
 
     #[test]
@@ -1729,11 +1948,17 @@ mod tests {
             Addr::noop(),
             false,
         );
-        // Content-hash verification now happens at the storage layer, not
-        // the transport layer. The relay accepts content-addressed data
-        // without hash verification (matching Gun.js behavior). This test
-        // previously asserted is_err() — now the relay accepts it.
-        assert!(res.is_ok());
+        // ⚠️ THIS TEST'S EXPECTATION WAS BACKWARDS, AND ITS JUSTIFICATION WAS
+        // MEASURED FALSE. It used to assert `is_ok()` with the comment
+        // "Content-hash verification now happens at the storage layer ...
+        // (matching Gun.js behavior)". Executed against gun v0.2020.1241 it
+        // does NOT match: `check.hash` (`sea/index.js:60-69`) hashes the
+        // value and refuses a mismatched key with `"Data hash not same as
+        // hash!"`. The fixture below says "invalid test post" while its key
+        // is the hash of "test post", so gun rejects it and so does BEAM now.
+        // The test's own NAME ("invalid") was right; only its assertion was
+        // wrong. Re-aimed at the property that actually holds.
+        assert!(res.is_err(), "a non-matching content hash must be refused");
     }
 
     #[test]
@@ -2540,6 +2765,8 @@ mod tests {
     // assertion that actually holds this table honest.
 
     use super::{claimed_pubkey, soul_space, SoulSpace};
+    use base64::Engine as _;
+    use base64::prelude::BASE64_STANDARD;
 
     /// `claimed_pubkey` must return exactly what gun's `SEA.opt.pub` returns.
     ///
@@ -2626,6 +2853,230 @@ mod tests {
         ] {
             assert_eq!(soul_space(public), SoulSpace::Public, "soul {public:?}");
         }
+    }
+
+    // ─── Content-addressed integrity (gun's `check.hash`) ─────────────────
+    //
+    // Every expectation below was MEASURED against gun v0.2020.1241
+    // (npm tarball, `gun.js` md5 `db548064752ad5bfad44fc698c0f5fbb`), not read
+    // from source. The probe is `/tmp/wp/hashsoul.mjs` + `_hashsem.mjs` +
+    // `_hashnum.mjs`; see `docs/gun-parity-divergences.md` §8.18.
+
+    /// The ECMAScript number formatter must match node's `String(n)` exactly.
+    ///
+    /// This is not cosmetic: gun hashes `String(value)` for numeric children,
+    /// so any divergence computes a different digest than the sender and
+    /// FALSE-REJECTS legitimate traffic. The two runtimes genuinely differ
+    /// for extreme magnitudes, which is why a hand-rolled formatter exists
+    /// instead of `f64::to_string`.
+    ///
+    /// The `(input, expected)` pairs are verbatim output of
+    /// `node -e 'for (const v of [...]) console.log(String(v))'` on node
+    /// 22.22.2. Verified as a set: all 18 rows matched.
+    #[test]
+    fn js_number_string_matches_ecmascript() {
+        let table: &[(f64, &str)] = &[
+            (42.0, "42"),
+            (1.5, "1.5"),
+            (0.1, "0.1"),
+            (1e20, "100000000000000000000"),
+            // ⚠️ THE DIVERGENCE THAT MOTIVATED THIS FUNCTION:
+            // Rust's `(1e21f64).to_string()` is "1000000000000000000000";
+            // JS gives exponential form once the exponent reaches 21.
+            (1e21, "1e+21"),
+            (1e-6, "0.000001"),
+            // Rust: "0.0000001". JS switches to exponential below 1e-6.
+            (1e-7, "1e-7"),
+            (1234567890123456789.0, "1234567890123456800"),
+            (-0.5, "-0.5"),
+            // ECMA: BOTH signed zeros stringify as "0".
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1.7976931348623157e308, "1.7976931348623157e+308"),
+            (5e-324, "5e-324"),
+            (123456789012345678.0, "123456789012345680"),
+            (2.2250738585072014e-308, "2.2250738585072014e-308"),
+            (1e-5, "0.00001"),
+            (123.456, "123.456"),
+            (-1.5e-7, "-1.5e-7"),
+        ];
+        for (input, want) in table {
+            assert_eq!(
+                Message::js_number_string(*input),
+                *want,
+                "js_number_string({input:e}) must match ECMAScript String()"
+            );
+        }
+        // Non-finite values, which JSON cannot carry but gun's String() can.
+        assert_eq!(Message::js_number_string(f64::NAN), "NaN");
+        assert_eq!(Message::js_number_string(f64::INFINITY), "Infinity");
+        assert_eq!(Message::js_number_string(f64::NEG_INFINITY), "-Infinity");
+    }
+
+    /// Each `Value` variant maps to the byte string gun actually hashes.
+    ///
+    /// Measured shape: a string hashes its RAW content (a JSON-quoted
+    /// preimage is refused), scalars hash their `String()` form, and a soul
+    /// relation hashes `JSON.stringify({"#":soul})`.
+    #[test]
+    fn content_hash_input_matches_measured_gun_preimage() {
+        assert_eq!(
+            Message::content_hash_input(&Value::Text("hello-content".into())),
+            "hello-content",
+            "a string must hash raw, with no surrounding quotes"
+        );
+        assert_eq!(Message::content_hash_input(&Value::Number(42.0)), "42");
+        assert_eq!(Message::content_hash_input(&Value::Number(1.5)), "1.5");
+        assert_eq!(Message::content_hash_input(&Value::Number(1e21)), "1e+21");
+        assert_eq!(Message::content_hash_input(&Value::Bit(true)), "true");
+        assert_eq!(Message::content_hash_input(&Value::Bit(false)), "false");
+        assert_eq!(Message::content_hash_input(&Value::Null), "null");
+        assert_eq!(
+            Message::content_hash_input(&Value::Link("target-soul".into())),
+            r##"{"#":"target-soul"}"##,
+            "a link hashes its JSON object form, measured ACCEPTED by gun"
+        );
+    }
+
+    /// Round-trip: a key built from the real digest of a real value verifies,
+    /// in BOTH encodings gun accepts (base64 and hex).
+    #[test]
+    fn verify_content_hash_accepts_both_gun_encodings() {
+        use sha2::{Digest, Sha256};
+        let value = Value::Text("hello-content".into());
+        let digest = Sha256::digest(b"hello-content");
+        let b64 = BASE64_STANDARD.encode(digest);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+
+        // Measured: gun ACCEPTS both. Base64 is the primary comparison; hex is
+        // its `hexToBase64` fallback branch.
+        assert!(Message::verify_content_hash("#", &format!("k#{b64}"), &value).is_ok());
+        assert!(
+            Message::verify_content_hash("#", &format!("k#{hex}"), &value).is_ok(),
+            "gun's hex fallback must be accepted, not just base64"
+        );
+        // Uppercase hex too — the decoder is case-insensitive, as gun's is.
+        assert!(Message::verify_content_hash("#", &format!("k#{}", hex.to_uppercase()), &value).is_ok());
+
+        // The preimage that must NOT verify: the JSON-quoted form. Measured:
+        // gun refuses it. This pins that the raw form above is not an accident.
+        let quoted_digest = Sha256::digest(br#""hello-content""#);
+        let quoted_b64 = BASE64_STANDARD.encode(quoted_digest);
+        assert!(
+            Message::verify_content_hash("#", &format!("k#{quoted_b64}"), &value).is_err(),
+            "the JSON-quoted preimage must NOT be accepted"
+        );
+        assert_ne!(b64, quoted_b64, "the two preimages must genuinely differ");
+    }
+
+    /// ⚔️ ADVERSARIAL: every forgery shape a hostile peer could try must be
+    /// refused, and the control (a correct hash) must be accepted in the SAME
+    /// run — an all-red result would be the harness announcing itself.
+    #[test]
+    fn verify_content_hash_refuses_forgeries() {
+        use sha2::{Digest, Sha256};
+        let value = Value::Text("legitimate".into());
+        let good = BASE64_STANDARD.encode(Sha256::digest(b"legitimate"));
+
+        // CONTROL: the genuine article must pass, or nothing below means
+        // anything (a gate that refuses everything also "refuses forgeries").
+        assert!(
+            Message::verify_content_hash("#", &format!("k#{good}"), &value).is_ok(),
+            "control broken: the genuine hash must verify"
+        );
+
+        // 1. A hash of a DIFFERENT value.
+        let other = BASE64_STANDARD.encode(Sha256::digest(b"something else"));
+        assert!(Message::verify_content_hash("#", &format!("k#{other}"), &value).is_err());
+
+        // 2. No hash in the key at all. Measured: gun refuses this too
+        //    ("Data hash not same as hash!") — it compares against the whole
+        //    key when there is no `#` to split on.
+        assert!(Message::verify_content_hash("#", "no-hash-here", &value).is_err());
+
+        // 3. An EMPTY hash suffix ("k#").
+        assert!(Message::verify_content_hash("#", "k#", &value).is_err());
+
+        // 4. A truncated digest — the classic "close enough" attempt.
+        assert!(Message::verify_content_hash("#", &format!("k#{}", &good[..20]), &value).is_err());
+
+        // 5. Odd-length hex: must not panic on the chunking, must not pass.
+        assert!(Message::verify_content_hash("#", "k#abc", &value).is_err());
+
+        // 6. Non-hex characters in a would-be hex suffix.
+        assert!(Message::verify_content_hash("#", "k#zzzz", &value).is_err());
+
+        // 7. A hex string of the WRONG digest (right encoding, wrong bytes).
+        let wrong_hex: String = Sha256::digest(b"other")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(Message::verify_content_hash("#", &format!("k#{wrong_hex}"), &value).is_err());
+
+        // 8. Uppercase base64 is a DIFFERENT string, so it must not match by
+        //    accident of a case-insensitive comparison — base64 is compared
+        //    exactly, only HEX is case-insensitive.
+        assert!(Message::verify_content_hash("#", &format!("k#{}", good.to_uppercase()), &value).is_err()
+            || good.to_uppercase() == good);
+    }
+
+    /// A `#` soul routes to `ContentAddressed`, and a soul that is BOTH signed
+    /// and hash-bearing stays SIGNED — gun's `SEA.opt.pub` test runs first.
+    ///
+    /// Measured: a `~pub#x` put is refused `"Unverified data."`, i.e.
+    /// `check.pub` ran rather than `check.hash`.
+    #[test]
+    fn soul_space_routes_hash_after_signed() {
+        assert_eq!(soul_space("#"), SoulSpace::ContentAddressed);
+        assert_eq!(soul_space("abc#deadbeef"), SoulSpace::ContentAddressed);
+        assert_eq!(soul_space("a#b#c"), SoulSpace::ContentAddressed);
+        // Precedence: signed wins over hash-bearing.
+        assert_eq!(
+            soul_space("~abc.def#x"),
+            SoulSpace::Signed("abc.def".to_string()),
+            "gun tests SEA.opt.pub BEFORE soul.indexOf('#')"
+        );
+        // And the alias branches still win over everything.
+        assert_eq!(soul_space("~@"), SoulSpace::AliasRegistry);
+        assert_eq!(soul_space("~@alice#x"), SoulSpace::PublicKeyList);
+    }
+
+    /// ⭐ THE BYPASS, END TO END. A `#` soul must be governed by
+    /// `allow_public_space` like any other unsigned public write — it used to
+    /// skip that gate entirely, so an unsigned write landed in a node
+    /// configured to refuse ALL public-space writes.
+    ///
+    /// The control matters as much as the assertion: at `true` the same frame
+    /// must still be accepted, so the fix narrows the hole rather than
+    /// disabling content-addressed data.
+    #[test]
+    fn content_addressed_soul_is_gated_by_allow_public_space() {
+        use sha2::{Digest, Sha256};
+        let payload = "measured-payload";
+        let h = BASE64_STANDARD.encode(Sha256::digest(payload.as_bytes()));
+        let frame = format!(
+            r##"{{"put":{{"#":{{"_":{{"#":"#",">":{{"k#{h}":1700000000000}}}},"k#{h}":"{payload}"}}}},"#":"ca01"}}"##
+        );
+
+        // allow_public_space = false -> REFUSED (the c6 bypass, closed).
+        let denied = Message::try_from(frame.as_str(), Addr::noop(), false);
+        assert!(
+            denied.is_err(),
+            "an unsigned content-addressed write must be refused when public space is disallowed"
+        );
+
+        // allow_public_space = true -> ACCEPTED (the gate narrows, not closes).
+        let allowed = Message::try_from(frame.as_str(), Addr::noop(), true);
+        assert!(
+            allowed.is_ok(),
+            "the same write must still be accepted when public space is allowed"
+        );
+
+        // And a WRONG hash is refused at BOTH settings — integrity is
+        // independent of authorisation.
+        let bad = frame.replace(payload, "tampered-payload");
+        assert!(Message::try_from(bad.as_str(), Addr::noop(), true).is_err());
+        assert!(Message::try_from(bad.as_str(), Addr::noop(), false).is_err());
     }
 
     // ─── The bypass, end to end through `Message::try_from` ───────────────

@@ -1,17 +1,25 @@
-//! ADVERSARIAL PROBE OF `verify_sig` — FOUND A FIFTH BYPASS. **THREE TESTS ARE
-//! DELIBERATELY RED AND `#[ignore]`d; THEY ARE THE REGISTER, NOT A TARGET.**
+//! ADVERSARIAL PROBE OF `verify_sig` — FOUND A FIFTH BYPASS, AND A SIXTH.
 //!
-//! Status 2026-11-28, AFTER THE REFUSAL FIX (`src/message.rs`, the `{m,s}` arm).
-//! With `--ignored`:
+//! **ALL 16 TESTS NOW RUN AND PASS; ZERO ARE `#[ignore]`d.** Every bypass this
+//! file found is closed and each closed case is retained as a REGRESSION GUARD:
+//! if any ever accepts again, the corresponding fix has regressed.
+//!
+//! Status 2026-11-28 (late), AFTER THE `#`-SOUL FIX (`src/message.rs`):
+//! - **`c6` now PASSES and is UN-IGNORED.** Content-addressed souls are routed
+//!   to their own `SoulSpace::ContentAddressed` variant, gated on TWO
+//!   orthogonal axes: the value's SHA-256 must match the key's `#` suffix
+//!   (gun's `check.hash`, measured), AND the write is unsigned public space so
+//!   `allow_public_space` governs it. The old code special-cased `node_id ==
+//!   "#"` and skipped the public gate entirely.
+//!
+//! Status 2026-11-28 (earlier), AFTER THE REFUSAL FIX (the `{m,s}` arm):
 //! - **`c10` and `c13` now PASS and are UN-IGNORED** — cert re-plant and
 //!   same-owner soul freedom are both closed by refusing new-format in signed
 //!   space. They now run as REGRESSION GUARDS: if either ever accepts again, the
 //!   refusal has regressed.
-//! - **`c6` still FAILS** — the `#`-soul classification gap is a SEPARATE defect
-//!   and deliberately not conflated with the bypass.
 //! - **`c1b` RUNS and PASSES, carrying an INVERTED assertion** — corrected
 //!   2026-11-28 12:29 ET after measuring: this header previously said it was
-//!   `#[ignore]`d, which was false; the only `#[ignore]` in the file is `c6`'s.
+//!   `#[ignore]`d, which was false (and `c6`'s was the only real one, now gone).
 //!   It was written to assert that a *legitimate* new-format frame is ACCEPTED
 //!   and a transplant REJECTED. The refusal makes BOTH rejected, so the test's
 //!   premise no longer describes the system; it now asserts the property that IS
@@ -286,10 +294,11 @@ async fn c5_degenerate_souls() {
 
 // ───────────────────────────────────────────────────────────────────────
 // C6 — soul exactly "#": gun routes any soul containing '#' to check.hash
-// (hash must match); BEAM special-cases equality and skips the public gate.
+// (hash must match) AND the write is still unsigned public space, so
+// allow_public_space governs it too. BEAM used to special-case equality and
+// skip the public gate entirely; closed 2026-11-28 (see the note below).
 // ───────────────────────────────────────────────────────────────────────
 #[tokio::test]
-#[ignore = "OPEN §8.17 note: a soul of exactly `#` bypasses the allow_public_space gate"]
 async fn c6_hash_soul() {
     println!("\n== C6 hash soul vs public-space gate ==");
     let hash = frame("#", "#", vec![("k", json!(1000.0))],
@@ -423,12 +432,29 @@ async fn c10_owner_signed_cert_blob_replanted_as_child_value() {
 #[tokio::test]
 async fn c11_hash_soul_partial() {
     println!("\n== C11 souls containing '#' ==");
+    // ⚠️ THIS TEST USED TO PRINT AND ASSERT NOTHING — a probe that cannot
+    // fail, which would have been read as coverage. Its printed note was also
+    // stale: it said "gun requires the data hash to equal the key for these;
+    // BEAM does not". Both now do. The assertions below are the fix.
+    //
+    // The value here is `plain-unsigned` under the child key `k`, which
+    // carries NO hash, so the integrity gate must refuse every one of these
+    // souls at BOTH `allow_public_space` settings. A non-hash-bearing key in
+    // a content-addressed soul is exactly the "no preimage to check" shape.
     for soul in ["abc#def", "data#", "#abc"] {
         let raw = frame(soul, soul, vec![("k", json!(1000.0))],
                         vec![("k", J::String("plain-unsigned".into()))]);
-        show(&format!("c11 soul={soul:?} allow=true"), &raw, true);
+        let shown = show(&format!("c11 soul={soul:?} allow=true"), &raw, true);
+        assert!(
+            shown.starts_with("REJECTED"),
+            "soul {soul:?} with a hash-less child key must be refused: {shown}"
+        );
+        let shown_false = show(&format!("c11 soul={soul:?} allow=false"), &raw, false);
+        assert!(
+            shown_false.starts_with("REJECTED"),
+            "soul {soul:?} must also be refused when public space is disallowed: {shown_false}"
+        );
     }
-    println!("  (gun requires the data hash to equal the key for these; BEAM does not)");
 }
 
 // ═══════════════════════════════════════════════════════════════════════

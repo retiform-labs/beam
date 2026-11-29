@@ -1061,12 +1061,148 @@ space — only the hole was.
 changes when `sign_value` starts signing location**, so that step carries its own compat question.
 Full measured record: `drawer_wing_beam_acl-parity-recon_9ff0b5e7e22cf49a4b4897a7`.
 
-**Pinned (all `#[ignore]`d, all RED, all correct to be red):**
+**Pinned as REGRESSION GUARDS (all now RUN and PASS, none `#[ignore]`d):**
 `c1b_new_format_state_and_key_transplant` · `c10_owner_signed_cert_blob_replanted_as_child_value` ·
 `c13_soul_is_unbound_too` · `c6_hash_soul`.
 
-**Also measured, lower severity, same lap:** a soul of exactly `#` is accepted at
-`allow_public_space=false` (`c6`), because `node_id == "#"` reaches an empty match arm at
-`src/message.rs:1380` and is therefore classified neither signed nor public. Gun routes **any**
-soul containing `#` to `check.hash`, which requires the value to hash-match the key. Undocumented
-in BEAM; reported, not fixed.
+**✅ SUPERSEDED — `c6` IS FIXED. See §8.18 below.** This paragraph used to read: *"a soul of exactly
+`#` is accepted at `allow_public_space=false` (`c6`) … Undocumented in BEAM; reported, not fixed."*
+Measured against gun and closed 2026-11-28; the content-addressed gate now enforces both the
+hash preimage and `allow_public_space`.
+
+---
+
+### §8.18 ✅ CONTENT-ADDRESSED (`#`) SOULS — HASH VERIFIED AND PUBLIC-SPACE GATED — **FIXED 2026-11-28**
+
+**Status: CLOSED.** This closes the `c6` item §8.17 left open, and replaces a comment in the
+code that asserted a gun behaviour which is measurably false.
+
+#### What BEAM did wrong
+
+`from_put_obj` opened the child loop with:
+
+```rust
+if node_id == "#" {
+    // Content-hash addressed data. Gun.js relays these without verification at
+    // the transport layer -- hash verification belongs at the storage layer. We
+    // skip the check here so relay nodes can forward content-addressed data they
+    // don't need to validate.
+    // (Previous code compared BASE64_STANDARD.encode(hash) against a hex-encoded
+    // child key -- a format mismatch that rejected all client audit log entries.)
+} else if is_public_space && !allow_public_space {
+    return Err("public space writes not allowed ...");
+}
+```
+
+Two defects in one branch:
+
+1. **A FALSE CLAIM ABOUT THE REFERENCE.** *"Gun.js relays these without verification at the
+   transport layer"* is measurably wrong — see the table below.
+2. **A BYPASS OF `allow_public_space`.** A `#`-bearing soul classified as `SoulSpace::Public`, but
+   the `if` arm skipped the public-space rejection entirely, so an **unsigned** write landed in a
+   node configured to refuse **all** public-space writes, provided the writer computed any
+   well-formed hash.
+
+The parenthetical is itself evidence the gate was never right: an earlier attempt was **abandoned**
+over a base64-vs-hex mismatch rather than fixed, and the mismatch was recorded as a reason to skip
+rather than a bug to close.
+
+#### What gun actually does — MEASURED, not read
+
+Pristine `gun@0.2020.1241` npm tarball (`gun.js` md5 `db548064752ad5bfad44fc698c0f5fbb`), stock
+relay (plain `http.Server`, `file:null`, `radisk:false`, no `root.on('get')`, no taps), raw
+WebSocket put frames, storage read from `gun._.root.graph[soul][key]` (not a wire read-back, so a
+result cannot be satisfied by a value that was already there). Every probe uses a fresh soul.
+
+**The instrument is committed and reproducible:**
+```
+cd tests/wire-live && node _content_hash_parity.mjs
+```
+It asserts the gun tarball's md5 before running, prints `PRISTINE: yes`, and re-derives every row
+below — hash verification, both encodings, dispatch precedence, and the per-type preimage. A doc
+citing a probe that does not exist is a citation to nothing, which is why the script ships.
+
+| Probe | Result |
+|---|---|
+| `#` soul, key carries the **correct** digest | **ACCEPTED** |
+| `#` soul, key carries a **wrong** digest | **REJECTED** `"Data hash not same as hash!"` |
+| `#` soul, key has **no** `#` at all | **REJECTED** `"Data hash not same as hash!"` |
+| key suffix as **base64** | ACCEPTED (`check.hash` primary comparison) |
+| key suffix as **hex** | ACCEPTED (`hexToBase64` fallback branch) |
+| mid-soul `abc#<hash>` | ACCEPTED — routed by `soul.indexOf('#')`, not equality |
+| soul that is BOTH signed and hash-bearing (`~pub#x`) | `"Unverified data."` — **`SEA.opt.pub` runs FIRST** |
+| plain public soul, unsigned (control) | ACCEPTED — public space is unsigned by design |
+
+**Dispatch order confirmed** (`sea/index.js:51-66`): `~@` → `~@*` → `SEA.opt.pub` →
+`indexOf('#')` → `check.any`. Hash-bearing is the **fifth** branch, evaluated **after** the
+signature branch.
+
+#### The hash preimage — measured per type
+
+`check.hash` calls `SEA.work(val, null, cb, {name:'SHA-256'})`. What it hashes, by value type:
+
+| Wire value | Preimage |
+|---|---|
+| string | the **raw content**, no surrounding quotes |
+| number / boolean / null | `String(val)` |
+| object (soul relation) | `JSON.stringify(val)` → `{"#":"soul"}` |
+
+Confirmed by construction: a key built from `sha256("hello-content")` is ACCEPTED while
+`sha256("\"hello-content\"")` is REFUSED.
+
+**⚠️ THE NUMBER FORMATTER IS LOAD-BEARING.** Gun hashes `String(n)` — ECMAScript's
+Number::toString. Rust's `f64::to_string` agrees for ordinary magnitudes and **diverges at the
+extremes**:
+
+| value | Rust `to_string` | JS `String` |
+|---|---|---|
+| `1e21` | `1000000000000000000000` | `1e+21` |
+| `1e-7` | `0.0000001` | `1e-7` |
+
+Using `to_string` would compute a different digest than the sender for those values and
+**false-reject legitimate gun traffic — strictly worse than the hole being closed.** BEAM
+therefore carries `js_number_string`, implementing ECMA-262 §7.1.12.1, verified against node
+22.22.2 on 18 boundary values including `1e21`, `5e-324`, `-0`, and `f64::MAX`
+(`js_number_string_matches_ecmascript`).
+
+#### The fix
+
+- New `SoulSpace::ContentAddressed` variant, reached in `soul_space()` **after** the signed test,
+  mirroring gun's dispatch order.
+- New `verify_content_hash` — SHA-256 over `content_hash_input`, compared against the last
+  `#`-delimited key segment in **base64**, with a strict **hex** fallback (gun's `hexToBase64`).
+  A hash-less or empty-suffix key is refused, matching gun.
+- The `node_id == "#"` special case is **gone**. `ContentAddressed` leaves `is_public_space = true`,
+  so `allow_public_space` now governs it like any other unsigned public write.
+
+#### Why BOTH gates — and why they are not the same gate
+
+**Integrity ≠ authorisation.** Any peer can compute a valid SHA-256 of arbitrary content, so a
+passing hash proves only *the bytes are what the key claims* — it grants no write authority.
+`allow_public_space` answers a different question (*may unsigned public-space writes land here at
+all?*). The two are orthogonal and both apply; collapsing them either way would be wrong —
+hash-only would reopen the authorisation hole, public-only would accept forged content.
+
+**Divergence from gun, deliberate and in the strict direction:** gun has no
+`allow_public_space` concept, so it accepts content-addressed writes unconditionally. BEAM refuses
+them when a node disallows public space. This is the same class as §8.12's metadata rejection —
+strict, documented, and pinned by a control asserting legitimate writes still land.
+
+#### Test coverage (`src/message.rs`, `tests/adversarial_shard_probe.rs`)
+
+| Test | Class | Covers |
+|---|---|---|
+| `js_number_string_matches_ecmascript` | unit | 18 node-verified values + non-finite |
+| `content_hash_input_matches_measured_gun_preimage` | unit | one case per `Value` variant |
+| `verify_content_hash_accepts_both_gun_encodings` | unit | base64 **and** hex; quoted-preimage refusal |
+| `verify_content_hash_refuses_forgeries` | adversarial | 8 forgery shapes **plus an accepted control in the same run** |
+| `soul_space_routes_hash_after_signed` | regression | gun's dispatch precedence |
+| `content_addressed_soul_is_gated_by_allow_public_space` | e2e | refused at `false`, accepted at `true`, tampered hash refused at both |
+| `valid_content_addressed_data` | regression | re-aimed: real hash accepted (flag now `true`, premise stated) |
+| `invalid_content_addressed_data` | regression | **re-aimed**: was `is_ok()` with a false "matches Gun.js" comment, now `is_err()` |
+| `c6_hash_soul` | adversarial | **un-ignored**, was the red register entry |
+| `c11_hash_soul_partial` | adversarial | **gained assertions** — it printed and could not fail |
+
+`invalid_content_addressed_data` is worth naming: the fixture's value says `invalid test post` while
+its key is the hash of `test post`, so **gun rejects it and BEAM now agrees**. The test's own NAME
+was right the whole time; only its assertion and its justification were wrong.
