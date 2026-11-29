@@ -646,3 +646,76 @@ async fn defect_signed_value_is_refused_in_signed_space() {
     );
     println!("DEFECT (current, to be fixed): {err:?}");
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// R2 — NESTED SIGNED WRITES: the ancestor LINK is refused too
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// MEASURED 2026-11-28. This is a SECOND, larger regression than R1 above, from
+// the SAME commit that closed the fifth bypass.
+//
+// `Node::put` on a depth-2 path emits TWO souls:
+//   - the leaf's parent (`~<pub>/secrets`) carrying `{ "<child>": <value> }`
+//   - the root (`~<pub>`) carrying `{ "secrets": {"#": "~<pub>/secrets"} }`
+//     ← a LINK, written by `add_parent_nodes` (`src/node.rs:885`)
+//
+// `~<pub>` is `SoulSpace::Signed`. `verify_sig` walks every child in `>`
+// and, at `src/message.rs:1044`, refuses any value that is not a string:
+//
+//     .ok_or("unsigned non-envelope value in signed space (link or scalar)")?
+//
+// A LINK is a JSON object, not a string. So the entire put is refused — which
+// means a signed user-space write at depth >= 2 cannot cross a peer boundary
+// AT ALL, independently of the `{m,s}` refusal in R1.
+//
+// That refusal used to be a permissive `continue`. `git log -S` on the error
+// string dates it to `dfb4353` (2026-11-28) — the same arc as `db9f6c3`.
+// Closing the bypasses also closed this path, and nothing noticed because the
+// five bypass tests all exercise SHALLOW frames.
+//
+// NOT ESTABLISHED HERE: whether Gun accepts such a link. A probe of
+// `SEA.opt.pack` over a raw put containing a link returned `"[object Object]"`
+// and `SEA.verify` returned `undefined` — suggestive, but it fed pack the RAW
+// put shape rather than the SEA `{':','~'}` shape gun actually signs, so it is
+// NOT a measurement of gun's accept path. Treat gun's behaviour as UNKNOWN
+// until probed correctly; see the plan's §6 U1.
+
+#[test]
+fn defect_ancestor_link_is_refused_in_signed_space() {
+    let pubkey = format!("{}.{}", "A".repeat(43), "B".repeat(43));
+    let root = format!("~{pubkey}");
+    let mid = format!("{root}/secrets");
+
+    // Exactly what `to_writer` emits for a depth-2 write: the root soul holds
+    // the LINK to the child soul; the child soul holds the value.
+    let frame = json!({
+        "put": {
+            mid.clone(): {
+                "_": { "#": mid, ">": { "docs__shared": 1_700_000_000_000.0_f64 } },
+                "docs__shared": "THE-BLOB",
+            },
+            root.clone(): {
+                "_": { "#": root, ">": { "secrets": 1_700_000_000_000.0_f64 } },
+                "secrets": { "#": mid },
+            },
+        },
+        "#": "r2-msg"
+    });
+    let wire = serde_json::to_string(&frame).unwrap();
+
+    let result = Message::try_from(&wire, Addr::noop(), false);
+
+    // Asserts the BROKEN behaviour deliberately, so the regression cannot fall
+    // off the record. When the fix lands this goes RED — invert it and rename
+    // to `pin_ancestor_link_is_accepted_in_signed_space` in the SAME commit.
+    let err = result.expect_err(
+        "DEFECT EXPECTED: an ancestor link in signed space should currently be \\
+         REFUSED. If this now succeeds, the fix has landed — invert and rename \\
+         to pin_*, do not delete.",
+    );
+    assert!(
+        err.contains("link or scalar"),
+        "the refusal must be the non-envelope arm, not something else; got: {err:?}"
+    );
+    println!("DEFECT R2 (current, to be fixed): {err:?}");
+}
