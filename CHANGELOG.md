@@ -387,6 +387,18 @@ signed soul.
 
 #### Breaking
 
+- **Minimum supported Rust version raised from 1.85 to 1.87.** This is not a
+  preference: `cargo audit` flagged three vulnerabilities on the ECDSA signing
+  path, and the patched floor for `crypto-bigint` (0.7.6) itself requires Rust
+  1.87, so no version of the fixed code builds on 1.85. The advisories are
+  RUSTSEC-2026-0387 (`crypto-bigint`, timing variability in operations intended
+  to be constant-time), RUSTSEC-2026-0385 (`ctutils`, non-constant-time mask
+  generation and `u128` comparisons) and RUSTSEC-2026-0592 (`url`, stack
+  overflow in `Url::origin()` on nested `blob:` URLs); a fourth,
+  RUSTSEC-2026-0386 (`tokio`, `AsyncFd` I/O safety), was cleared in the same
+  pass. Anyone building BEAM on a toolchain older than 1.87 will need to
+  upgrade. `cargo deny check` reports advisories, bans, licenses and sources
+  all clean.
 - Signatures and certificates produced by BEAM before this release do not
   verify, and never verified under Gun.js either. Wire data signed by a
   genuine Gun.js peer now verifies for the first time.
@@ -411,8 +423,11 @@ section is reconstructed here from the fifteen commits `v0.19.1..27adb8c`. No
 functional or API changes: identity, packaging and CI only.
 
 ### Changed
-- Package identity moved to Retiform Labs: repository and homepage URLs now
-  point at `retiform.dev` / the `retiform-labs` org.
+- Package identity moved to Retiform Labs: `repository` and `homepage` in
+  `Cargo.toml` moved from `github.com/guan-tends/beam` to
+  `github.com/retiform-labs/beam`. The URL host stayed GitHub throughout; the
+  organisation is what changed. (`retiform.dev` is a separate surface and is
+  not referenced by the manifest.)
 - npm distribution scope migrated to `@retiform/beamdb`; the unscoped `beamdb`
   package is deprecated with a pointer to the new name.
 - README rebranded (organisation, domain, scope) and given a Sage Labs footer

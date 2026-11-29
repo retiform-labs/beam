@@ -49,11 +49,11 @@ test-native:
     cargo test --test integration
     echo "=== Wire live tests (Gun.js interop) ==="
     cargo test --test wire_live -- --ignored --test-threads=1
-    echo "=== NATIVE TESTS PASS ✅ (358 tests) ==="
+    echo "=== NATIVE TESTS PASS ✅ (count is printed per target above) ==="
 
 # ─── Stage 3: WASM Tests ─────────────────────────────────────────────
 
-# Run WASM test suites (5 unit + 7 Node.js integration + 3 Playwright browser)
+# Run WASM test suites: wasm-bindgen unit, Node.js integration, Playwright browser
 test-wasm:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -78,7 +78,7 @@ test-wasm:
     # session bus (full chromium aborts at launch without one under CI).
     # See playwright.config.mjs for the executablePath rationale.
     xvfb-run -a dbus-run-session -- npx playwright test --reporter=line
-    echo "=== WASM TESTS PASS ✅ (9 unit + 8 node integration + 5 playwright) ==="
+    echo "=== WASM TESTS PASS ✅ (counts printed per suite above) ==="
 
 # ─── Stage 4: Fixture Tests ─────────────────────────────────────────
 
