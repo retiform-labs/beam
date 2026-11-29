@@ -112,6 +112,25 @@ Both regressions are now registered as `defect_*` tests that assert the broken b
 **R2 — accept same-graph links.** `verify_sig` should accept a `Value::Link` when the target stays inside the **same `~<pub>` graph**, and keep refusing a cross-owner link. A link is graph topology, not a value claim: it carries no payload, and the soul it points at is separately gated. Without this, BEAM refuses its own serializer's output (builder/parser round-trip, rule 72).
 **What it may claim:** BEAM↔BEAM relay works and the ACL invariant ("no unsigned VALUES") holds. **It must NOT be described as Gun parity** — Gun's link behaviour is U1, unmeasured.
 
+### 🔴 THE FIRST R2 ATTEMPT WAS WRONG AND WAS REVERTED (`b6869a4` → `f86b263`)
+
+**I shipped the link arm, ran the suite, then asked whether my own fix was safe — and it was not.** One probe:
+
+```
+{"put":{"~victim.pub":{"_":{"#":"~victim.pub",">":{"secrets":1000}},
+                       "secrets":{"#":"~victim.pub/hijacked"}}},"#":"x"}
+```
+
+…was **ACCEPTED** at `allow_public_space=false` with **no signed envelope anywhere in the message**. Any peer could write topology into any graph.
+
+**The reasoning failed at its first step.** I argued *"a link is topology, not a value claim, so it needs no signature."* True of what a link MEANS; false about what it can DO. Asserting a link inside `~<pub>` **changes that graph**, and "same graph" is a claim **the attacker makes about their own message**. Comparing the link's target string to the soul's owner key authenticates nothing — both strings came from the same unverified frame.
+
+**⇒ THE CORRECT SHAPE (this is the actual T1b design, do not re-improve it):** derive the graph owner from a **VERIFIED ENVELOPE in the same put**, i.e. authenticate first and only then accept structure. That means verification and insertion become two passes over the node: pass 1 verifies every envelope and collects the authenticated owner; pass 2 admits links whose target matches that *authenticated* owner. **A one-pass loop cannot do it, which is why the arm was impossible to make safe in place.**
+
+**What the failed attempt bought:** `unauthenticated_same_graph_link_is_never_accepted` — a permanent pin against re-introducing it, plus the knowledge that this fix is a restructure rather than an insertion.
+
+**State: R2 remains OPEN, `defect_ancestor_link_is_refused_in_signed_space` still asserts the broken behaviour, and the tree at `f86b263` is green (642/0/44/26 — baseline 640 plus the two new tests).**
+
 **⛔ NEITHER FIX MAY BE SHIPPED ALONE.** With R1 fixed and R2 broken the write still cannot cross a peer; with R2 fixed and R1 broken the envelope is still unbound and refused. They are one deliverable.
 
 ---
