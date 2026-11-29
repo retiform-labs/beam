@@ -185,8 +185,14 @@ envelope and the certificate are simultaneously present:
 - **And the fail-closed half, in the same commit.** Once classification was
   correct, values that had been reaching the permissive path — a plain string, a
   link, a number — had nothing to verify and were still being admitted. True
-  signed space now refuses every non-envelope value outright; the msg required
-  either a recognised envelope or a bare ancestor link, and neither is optional.
+  signed space now refuses every non-envelope value outright, with a distinct
+  message for each shape it can be (link or scalar, unparseable, not an object)
+  so the failure names what was actually wrong.
+- **The writer, not the gate, is what makes depth-2 writes work.** An ancestor
+  link is now emitted as a *signed envelope whose payload is the link*, which is
+  the shape Gun's own writer produces and its verifier accepts. Refusing bare
+  links and admitting signed links are the same policy seen from two sides; see
+  *"The stronger fix landed in this release"* under the `{m,s}` entry below.
 - **Both are pinned**, including a public-space control so a reject-everything
   patch cannot pass.
 
