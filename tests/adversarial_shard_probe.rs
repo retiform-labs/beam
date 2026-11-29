@@ -572,7 +572,7 @@ async fn c14_cross_owner_transplant_rejected() {
 /// The value is produced by the REAL `sea::sign` + `serde_json::to_string`
 /// path, not hand-written, so the fixture cannot drift from production.
 #[tokio::test]
-async fn defect_signed_value_is_refused_in_signed_space() {
+async fn pin_m_s_envelope_is_refused_in_signed_space() {
     let owner = sea::generate_pair().await.unwrap();
 
     // ── The payload `grant()` actually seals: an encrypt() result, an OBJECT.
@@ -617,34 +617,26 @@ async fn defect_signed_value_is_refused_in_signed_space() {
 
     let result = Message::try_from(&wire, Addr::noop(), false);
 
-    // ⚠️ DEFECT REGISTER — this asserts the BROKEN behaviour on purpose.
+    // ⚠️ PIN — THIS ASSERTION DID NOT INVERT WHEN THE FIX LANDED, and that is
+    // correct. Recording why, because the old text here said the opposite.
     //
-    // `db9f6c3` closed the fifth bypass by REFUSING `{m,s}` in signed space,
-    // because that envelope's signature binds the payload only. Correct as an
-    // ACL — but `sea::sign_value` PRODUCES `{m,s}`, and `grant()`/`secret()`
-    // write into `~<pub>/…` souls, which classify as `SoulSpace::Signed`.
-    // `Message::try_from` is the inbound gate on all four adapters. So a
-    // legitimately-signed BEAM value is now refused by any BEAM peer that
-    // receives it — BEAM↔BEAM relay of signed user-space writes is broken.
+    // The 2026-11-29 fix closed R1/R2 on the WRITE side, not the read side.
+    // The gate was always right to refuse `{m,s}` in signed space: that
+    // signature binds the payload alone, so accepting it re-opens the fifth
+    // bypass. What changed is that production no longer EMITS this shape —
+    // `Node::put_signed` / `sea::sign_value_at` produce the old-format
+    // `{':','~'}` envelope over `{#: soul, .: key, :: payload, >: state}`.
     //
-    // It stayed invisible because the writer discards the error:
-    // `let _ = node.put(signed)` (`src/sea/user.rs:460` and siblings). Local
-    // writes succeed; the data never reaches a peer; nothing logs.
+    // `sea::sign_value` remains public for compatibility, and its output is
+    // (correctly) refused here. That is the whole point of keeping this test:
+    // it guards the gate against being loosened to "fix" a writer bug.
     //
-    // MEASURED against the real emitted frame, not a hand-guessed one.
-    //
-    // WHEN THE FIX LANDS (old-format `{':','~'}` signed over `{#,.,:,>}`, i.e.
-    // location-bound), this test goes RED — that is the signal. Rename it to
-    // `pin_signed_value_survives_the_inbound_gate_in_signed_space` and invert
-    // the assertion in the SAME commit. Do not weaken it to green.
-    //
-    // See docs/plans/2026-11-28-signed-value-location-binding.md.
+    // See docs/plans/2026-11-29-writer-signs-its-own-location.md.
     let err = result.expect_err(
-        "DEFECT EXPECTED: {m,s} in signed space should currently be REFUSED. \
-         If this now succeeds, the fix has landed — invert this test and rename \
-         it to pin_*, do not delete it.",
+        "a {m,s} envelope must be REFUSED in signed space: its signature does \
+         not bind soul/key/state, so accepting it is the fifth bypass",
     );
-    println!("DEFECT (current, to be fixed): {err:?}");
+    println!("PINNED (must stay refused): {err:?}");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -681,7 +673,7 @@ async fn defect_signed_value_is_refused_in_signed_space() {
 // until probed correctly; see the plan's §6 U1.
 
 #[test]
-fn defect_ancestor_link_is_refused_in_signed_space() {
+fn pin_bare_ancestor_link_is_refused_in_signed_space() {
     let pubkey = format!("{}.{}", "A".repeat(43), "B".repeat(43));
     let root = format!("~{pubkey}");
     let mid = format!("{root}/secrets");
@@ -705,13 +697,18 @@ fn defect_ancestor_link_is_refused_in_signed_space() {
 
     let result = Message::try_from(&wire, Addr::noop(), false);
 
-    // Asserts the BROKEN behaviour deliberately, so the regression cannot fall
-    // off the record. When the fix lands this goes RED — invert it and rename
-    // to `pin_ancestor_link_is_accepted_in_signed_space` in the SAME commit.
+    // ⚠️ PIN — ALSO DID NOT INVERT. The fix was on the writer.
+    //
+    // MEASURED against Gun v0.2020.1241 (2026-11-29, both controls green): Gun's
+    // own writer emits ancestor values as SIGNED envelopes whose payload is the
+    // link object, never a bare `{"#": …}`, and its verifier accepts exactly
+    // that while rejecting the bare form with "Unverified data."
+    //
+    // ⇒ BEAM's verifier already matched the reference; BEAM's writer did not.
+    // `put_signed` now signs ancestor links. A bare link stays refused, and
+    // that refusal is the guard against the `b6869a4` bypass.
     let err = result.expect_err(
-        "DEFECT EXPECTED: an ancestor link in signed space should currently be \\
-         REFUSED. If this now succeeds, the fix has landed — invert and rename \\
-         to pin_*, do not delete.",
+        "an UNSIGNED ancestor link must be REFUSED; accepting it is the b6869a4 bypass",
     );
     assert!(
         err.contains("link or scalar"),

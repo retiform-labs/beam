@@ -365,6 +365,53 @@ pub fn is_pubkey_certified(payload: &JsonValue, pubkey: &str) -> bool {
     certify::is_certified(payload, pubkey)
 }
 
+/// Unwrap a stored signed value to its payload, accepting BOTH envelope shapes.
+///
+/// BEAM has written two shapes over its life and a peer may hold either:
+///
+/// * **old format** `{"__": payload, "~": signature}` — what [`sign_value_at`]
+///   emits, and what a real Gun peer emits. The payload is at `":"`.
+/// * **new format** `{"m": message, "s": signature}` — what [`sign_value`]
+///   emits, where `m` is the JSON TEXT of the payload.
+///
+/// Anything else is returned unchanged, which keeps pre-signature values and
+/// non-envelope user data readable.
+///
+/// # Why a shared helper rather than three inline copies
+///
+/// `sea::user` unwrapped this inline at three call sites with an
+/// `else { outer }` fallback. Adding the `":"` arm in three places is three
+/// chances to miss one, and a missed arm hands the caller an envelope instead
+/// of a payload — a silent read break with no error, on data that just started
+/// being written.
+///
+/// # Errors
+///
+/// `Err` only when the input parses as JSON and claims to be an envelope whose
+/// payload cannot be recovered (an `m` that is not a string, or JSON text that
+/// does not parse). A caller seeing `Err` holds data that is genuinely
+/// malformed, not merely old.
+pub fn unwrap_envelope(text: &str) -> Result<JsonValue, SeaError> {
+    let outer: JsonValue = serde_json::from_str(text)
+        .map_err(|e| SeaError::Crypto(format!("bad envelope json: {}", e)))?;
+
+    if let Some(m) = outer.get("m") {
+        // New format: `m` carries the payload as JSON text.
+        let msg = m
+            .as_str()
+            .ok_or_else(|| SeaError::Crypto("envelope m was not a string".into()))?;
+        return serde_json::from_str(msg)
+            .map_err(|e| SeaError::Crypto(format!("bad envelope m: {}", e)));
+    }
+
+    if let Some(payload) = outer.get(":") {
+        // Old format: the payload is the `:` field itself.
+        return Ok(payload.clone());
+    }
+
+    Ok(outer)
+}
+
 /// Sign JSON data and wrap as a BEAM Value::Text for user-space puts.
 /// The returned value is a JSON-serialized {"m": message, "s": signature} string.
 /// Call this before db.put(value) when writing authenticated user data.
@@ -372,6 +419,73 @@ pub async fn sign_value(data: &JsonValue, pair: &KeyPair) -> Result<BeamValue, S
     let signed = sign(data, pair).await?;
     let text = serde_json::to_string(&signed)
         .map_err(|e| SeaError::Crypto(format!("serialize signed: {}", e)))?;
+    Ok(BeamValue::Text(text))
+}
+
+/// Sign a value **at its location** and wrap as a `BeamValue::Text` envelope.
+///
+/// This is the ONLY signing entry point a signed-soul write should use.
+/// [`sign_value`] signatures cover the payload alone, so a peer cannot tell
+/// that a blob was written here rather than at some other key in some other
+/// soul under the same owner — which is why the inbound gate refuses the
+/// `{m,s}` shape outright (`docs/gun-parity-divergences.md` §8.17).
+///
+/// The signed bytes are the located object `{#: soul, .: child_key, :,
+/// payload, >: state}` and the emitted envelope is the old-format
+/// `{\":\": payload, \"~\": signature}` — byte-for-byte the shape a real Gun
+/// peer produces and verifies. MEASURED against Gun v0.2020.1241: its own
+/// writer emits exactly this, and its verifier accepts it while rejecting a
+/// bare `{\"#\": ...}` child with "Unverified data."
+///
+/// # Arguments
+///
+/// * `payload` — the value to sign (an encrypted blob, a link object, a scalar)
+/// * `pair` — the signing key; must be the owner of `soul` for the write to
+///   verify downstream
+/// * `soul` — the soul the value will be emitted under ON THE WIRE. Note this
+///   is the **parent** soul for a leaf value: `to_writer` skips any soul whose
+///   only child is `_`, so a leaf travels on its parent under the last path
+///   segment. Signing a location the wire never carries is the defect this
+///   whole arc exists to close.
+/// * `child_key` — the key the value will appear under on `soul`
+/// * `state` — the `>` timestamp the put will carry. MUST be the same value
+///   the wire emits or verification fails; callers get it from the put, never
+///   from a fresh clock read.
+///
+/// # Errors
+///
+/// Inherits [`sign`]'s errors, plus a serialization error if the envelope
+/// cannot be rendered.
+pub async fn sign_value_at(
+    payload: &JsonValue,
+    pair: &KeyPair,
+    soul: &str,
+    child_key: &str,
+    state: f64,
+) -> Result<BeamValue, SeaError> {
+    // Field order is load-bearing only in that `sign` and the verifier must
+    // agree. Both build through `serde_json::json!`, which lands on the same
+    // map type, so "#", ".", ":", ">" serialize identically on both sides.
+    let located = serde_json::json!({
+        "#": soul,
+        ".": child_key,
+        ":": payload,
+        ">": state,
+    });
+    let signed = sign(&located, pair).await?;
+
+    let mut envelope = serde_json::Map::new();
+    envelope.insert(":".to_string(), payload.clone());
+    envelope.insert(
+        "~".to_string(),
+        signed
+            .get("s")
+            .cloned()
+            .ok_or_else(|| SeaError::Crypto("sign returned no signature".into()))?,
+    );
+
+    let text = serde_json::to_string(&JsonValue::Object(envelope))
+        .map_err(|e| SeaError::Crypto(format!("serialize located envelope: {}", e)))?;
     Ok(BeamValue::Text(text))
 }
 

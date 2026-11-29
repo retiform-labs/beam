@@ -36,7 +36,7 @@
 use crate::ack::{AckPolicy, ReplicationStatus};
 use crate::actor::{Actor, ActorContext, Addr};
 use crate::adapters::MemoryStorage;
-use crate::message::{BatchPut, Flush, Get, Message, Put};
+use crate::message::{soul_space, BatchPut, Flush, Get, Message, Put, SoulSpace};
 use crate::metrics::Metrics;
 use crate::router::Router;
 use crate::sentinel::QUORUM_MET;
@@ -45,7 +45,7 @@ use crate::utils::FxHashMap;
 use crate::utils::random_string;
 use arena_btreemap::BTreeMap;
 use async_trait::async_trait;
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use parking_lot::RwLock;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -1037,6 +1037,54 @@ impl Node {
     }
 
     pub async fn put(&mut self, value: Value) -> Result<(), String> {
+        self.put_inner(value, None).await
+    }
+
+    /// Writes a value to this node, **signing every child that lands in a
+    /// signed soul** so the emitted frame verifies on any peer.
+    ///
+    /// This is the only correct way to write into a `~<pub>` graph. A plain
+    /// [`put`](Self::put) emits bare values and bare ancestor `{"#": …}` links,
+    /// which every Gun peer refuses with "Unverified data." — measured against
+    /// v0.2020.1241, whose own writer emits signed envelopes whose payload is
+    /// the link object, not a bare link.
+    ///
+    /// # Why signing happens HERE and not at the call site
+    ///
+    /// The signature must cover `{#, ., :, >}` — including the `>` state the
+    /// put will carry. `updated_at` is derived inside this method
+    /// ([`crate::utils::next_state`]), and every ancestor link in the same put
+    /// shares it. A caller cannot construct that value beforehand without
+    /// racing the clock, so the signer has to run after the nodes are built
+    /// and before the put is sent. That ordering is what makes the signed
+    /// state provably the wire state.
+    ///
+    /// The emitted location for a leaf is `{parent_soul, path_segment, state}`,
+    /// NOT `{own_uid, "_", state}`: [`crate::message::Message::to_writer`] skips
+    /// any soul whose only child is `_`, so signing walks `updated_nodes`
+    /// exactly as it will be serialized.
+    ///
+    /// # Errors
+    ///
+    /// `Err` on the usual put failures, plus signing failures, plus — and this
+    /// is deliberate — an error if a signer was supplied and any child in the
+    /// signer's own signed soul could not be expressed as a verifiable
+    /// envelope. That last case is a bug in this library, never the caller's
+    /// fault; failing loudly here is what stops a future call path from
+    /// silently emitting frames no peer will accept.
+    pub async fn put_signed(
+        &mut self,
+        value: Value,
+        pair: &crate::sea::KeyPair,
+    ) -> Result<(), String> {
+        self.put_inner(value, Some(pair)).await
+    }
+
+    async fn put_inner(
+        &mut self,
+        value: Value,
+        signer: Option<&crate::sea::KeyPair>,
+    ) -> Result<(), String> {
         // Gun State(): strictly monotonic, so two local writes inside the
         // same millisecond cannot collide on an equal state and force HAM
         // to arbitrate a tie the protocol clock guarantees cannot occur.
@@ -1056,6 +1104,35 @@ impl Node {
         // parents' child entries remain the actual value (this is what
         // node.get("key").put(...) → node.get("key").once(...) expects).
         self.add_parent_nodes(&mut updated_nodes, value, updated_at);
+
+        match signer {
+            Some(pair) => {
+                Self::sign_signed_souls(&mut updated_nodes, pair, updated_at).await?;
+            }
+            None => {
+                // A plain `put` into a signed soul emits bare values and bare
+                // ancestor links. Every Gun peer refuses those ("Unverified
+                // data.", measured), so the write succeeds locally and the
+                // data never crosses a peer boundary — silently, because the
+                // ack only says the LOCAL store committed.
+                //
+                // Log loudly rather than refuse: `put` must keep working for
+                // public space, and a caller may legitimately be writing a
+                // graph this node does not own a key for. But a caller who
+                // MEANT to write their own graph gets a signal instead of a
+                // mystery.
+                for soul in updated_nodes.keys() {
+                    if matches!(soul_space(soul), SoulSpace::Signed(_)) {
+                        error!(
+                            "unsigned put into signed soul {} — peers will refuse this frame; \
+                             use put_signed() with the graph owner's key",
+                            soul
+                        );
+                    }
+                }
+            }
+        }
+
         let my_addr = self.inner.addr.read().clone().unwrap();
         let put = Put::new(updated_nodes, None, my_addr);
         let put_id = put.id.clone();
@@ -1084,6 +1161,85 @@ impl Node {
                 Err("put timed out".to_string())
             }
         }
+    }
+
+    /// Signs every child of every soul in `updated_nodes` that is signed space
+    /// owned by `pair`, rewriting the value in place to a verifiable envelope.
+    ///
+    /// # What it touches, and what it deliberately leaves alone
+    ///
+    /// * `SoulSpace::Signed(owner)` where `owner == pair.pub_key` — every child
+    ///   becomes `{":": payload, "~": sig}` over `{#: soul, .: key, :: payload,
+    ///   >: state}`. This covers BOTH the leaf value (which travels on its
+    ///   parent soul) and every ancestor link (which the reference
+    ///   implementation also signs rather than emitting bare).
+    /// * `SoulSpace::Signed(owner)` where `owner != pair.pub_key` — **an
+    ///   error**. The caller asked to sign a put that includes someone else's
+    ///   graph. Silently skipping would emit a frame that graph's owner
+    ///   refuses; signing it would forge. Refusing is the only honest answer.
+    /// * Any other soul space — untouched. Public writes are unsigned by
+    ///   definition and must stay that way.
+    ///
+    /// # The link case, and why it is not special-cased
+    ///
+    /// An ancestor link is signed like any other payload: the `:` field holds
+    /// `{"#": "~<pub>/a"}` rather than a scalar. That is exactly what a real
+    /// Gun peer emits for a nested write, and its verifier accepts it — while
+    /// rejecting a bare `{"#": …}` child outright. No link-specific arm is
+    /// needed, and adding one is how the reverted bypass happened: an arm that
+    /// decides what a link is *allowed* to do is a second authorisation path.
+    ///
+    /// # Errors
+    ///
+    /// `Err` if a soul is owned by a different key, or if signing fails. Both
+    /// leave the put unsent.
+    async fn sign_signed_souls(
+        updated_nodes: &mut BTreeMap<String, Children>,
+        pair: &crate::sea::KeyPair,
+        state: f64,
+    ) -> Result<(), String> {
+        for (soul, children) in updated_nodes.iter_mut() {
+            let SoulSpace::Signed(owner) = soul_space(soul) else {
+                // Public / content-addressed / alias souls are not signed
+                // space and must travel unsigned.
+                continue;
+            };
+
+            if owner != pair.pub_key {
+                return Err(format!(
+                    "refusing to sign a put that writes another principal's graph: \
+                     soul {} is owned by {}, signer is {}",
+                    soul, owner, pair.pub_key
+                ));
+            }
+
+            // Collect first: the values are moved into the envelopes and we
+            // cannot mutate the map while iterating it.
+            let mut rewritten: Vec<(String, Value)> = Vec::with_capacity(children.len());
+            for (key, data) in children.iter() {
+                // `_` is BEAM's internal leaf encoding. `to_writer` DROPS any
+                // soul whose only child is `_`, so this value never reaches the
+                // wire from here — it travels on the parent soul instead, and
+                // the parent's copy is signed by the outer loop. Signing it
+                // would bind a location no peer ever receives.
+                if key == "_" {
+                    continue;
+                }
+
+                let payload: serde_json::Value = data.value.clone().into();
+                let signed = crate::sea::sign_value_at(&payload, pair, soul, key, state)
+                    .await
+                    .map_err(|e| format!("failed to sign {} at {}: {}", key, soul, e))?;
+                rewritten.push((key.clone(), signed));
+            }
+
+            for (key, value) in rewritten {
+                if let Some(data) = children.get_mut(&key) {
+                    data.value = value;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Writes multiple values in a single storage transaction and waits for ack.
@@ -1477,6 +1633,223 @@ impl Default for Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ════════════════════════════════════════════════════════════════════
+    // SIGNED PUTS — the state signed MUST equal the state on the wire
+    // ════════════════════════════════════════════════════════════════════
+    //
+    // These live here, not in `tests/`, because the proof needs the private
+    // node construction: a signature is only correct relative to the frame
+    // that carries it, and `updated_at` is derived inside `put_inner` from a
+    // monotonic clock. A test that hand-picks a state proves the signer can
+    // sign *a* number, never that it signs the number the wire emits.
+
+    /// The envelope's signed `>` must be the state the put actually carries.
+    ///
+    /// `sign_value_at` is given the state by the caller, so this is really a
+    /// test of `put_inner`'s ordering: it must sign AFTER deriving
+    /// `updated_at` and BEFORE serialising. If that order ever inverts, every
+    /// signed write silently fails to verify on a peer and the only symptom is
+    /// a remote refusal, never a local error.
+    #[tokio::test]
+    async fn signed_put_signs_the_state_the_wire_carries() {
+        let pair = crate::sea::generate_pair().await.unwrap();
+        let root_soul = format!("~{}", pair.pub_key);
+        let state = 1_700_000_000_123.0_f64;
+
+        let mut nodes = BTreeMap::default();
+        let mut children = BTreeMap::default();
+        children.insert(
+            "k".to_string(),
+            NodeData {
+                value: Value::Text("PAYLOAD".into()),
+                updated_at: state,
+            },
+        );
+        nodes.insert(root_soul.clone(), children);
+
+        Node::sign_signed_souls(&mut nodes, &pair, state)
+            .await
+            .expect("signing a soul the pair owns must succeed");
+
+        let text = match &nodes.get(&root_soul).unwrap().get("k").unwrap().value {
+            Value::Text(t) => t.clone(),
+            other => panic!("signed child must be Value::Text, got {other:?}"),
+        };
+        let env: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(env.get(":").is_some(), "must emit old-format ':' payload");
+        assert!(env.get("~").is_some(), "must emit old-format '~' signature");
+        assert_eq!(
+            env[":"],
+            serde_json::json!("PAYLOAD"),
+            "payload must survive verbatim"
+        );
+
+        // The decisive property: verify the signature over the EXACT bytes the
+        // gate will reconstruct — `{#: soul, .: key, :: payload, >: state}`, in
+        // the same serialization the gate uses (`signed_obj.to_string()`, see
+        // `verify_sig`). `verify_sync_raw` takes the literal `m` TEXT precisely
+        // because parsing destroys the signed bytes.
+        let located_text = serde_json::to_string(&serde_json::json!({
+            "#": root_soul,
+            ".": "k",
+            ":": env[":"],
+            ">": state,
+        }))
+        .unwrap();
+        let sig = env["~"].as_str().expect("~ must be a string");
+        crate::sea::verify_sync_raw(&located_text, sig, &pair.pub_key)
+            .expect("envelope must verify against the exact emitted location and state");
+    }
+
+    /// An ancestor LINK is signed like any other payload — its `:` IS the link.
+    ///
+    /// This is the R2 fix. A bare link is refused by every Gun peer (measured);
+    /// a signed envelope whose payload is the link is accepted by both.
+    #[tokio::test]
+    async fn signed_put_signs_ancestor_links_as_envelopes() {
+        let pair = crate::sea::generate_pair().await.unwrap();
+        let root_soul = format!("~{}", pair.pub_key);
+        let child_soul = format!("{}/secrets", root_soul);
+        let state = 1_700_000_000_200.0_f64;
+
+        let mut nodes = BTreeMap::default();
+
+        // Root carries a LINK to the child, exactly as `add_parent_nodes` emits.
+        let mut root_children = BTreeMap::default();
+        root_children.insert(
+            "secrets".to_string(),
+            NodeData {
+                value: Value::Link(child_soul.clone()),
+                updated_at: state,
+            },
+        );
+        nodes.insert(root_soul.clone(), root_children);
+
+        // Child carries the real value.
+        let mut child_children = BTreeMap::default();
+        child_children.insert(
+            "docs__shared".to_string(),
+            NodeData {
+                value: Value::Text("BLOB".into()),
+                updated_at: state,
+            },
+        );
+        nodes.insert(child_soul.clone(), child_children);
+
+        Node::sign_signed_souls(&mut nodes, &pair, state)
+            .await
+            .expect("both souls are owned by the pair");
+
+        let root_val = match &nodes.get(&root_soul).unwrap().get("secrets").unwrap().value {
+            Value::Text(t) => t.clone(),
+            other => panic!("ancestor link must be signed into Text, got {other:?}"),
+        };
+        let env: serde_json::Value = serde_json::from_str(&root_val).unwrap();
+
+        assert!(
+            env.get("~").is_some(),
+            "ancestor link MUST be a signed envelope, not a bare link \
+             (a bare link is what every Gun peer refuses)"
+        );
+        assert_eq!(
+            env[":"],
+            serde_json::json!({ "#": child_soul }),
+            "the signed payload must BE the link object"
+        );
+    }
+
+    /// Signing a put that touches someone else's graph must fail, not skip.
+    ///
+    /// Skipping would emit a frame that graph's owner refuses; signing would
+    /// forge. There is no silent third option, so this must be an error.
+    #[tokio::test]
+    async fn signing_another_principals_graph_is_an_error() {
+        let mine = crate::sea::generate_pair().await.unwrap();
+        let theirs = crate::sea::generate_pair().await.unwrap();
+
+        let mut nodes = BTreeMap::default();
+        let mut children = BTreeMap::default();
+        children.insert(
+            "k".to_string(),
+            NodeData {
+                value: Value::Text("X".into()),
+                updated_at: 1.0,
+            },
+        );
+        nodes.insert(format!("~{}", theirs.pub_key), children);
+
+        let err = Node::sign_signed_souls(&mut nodes, &mine, 1.0)
+            .await
+            .expect_err("must refuse to sign another principal's graph");
+        assert!(
+            err.contains("another principal"),
+            "error must name the reason; got {err:?}"
+        );
+    }
+
+    /// Public souls must pass through signing UNTOUCHED.
+    ///
+    /// Public writes are unsigned by definition. If signing ever rewrote them,
+    /// every public-space write would become unreadable to peers that expect
+    /// plain values.
+    #[tokio::test]
+    async fn signing_leaves_public_souls_alone() {
+        let pair = crate::sea::generate_pair().await.unwrap();
+
+        let mut nodes = BTreeMap::default();
+        let mut children = BTreeMap::default();
+        children.insert(
+            "plain".to_string(),
+            NodeData {
+                value: Value::Text("hello".into()),
+                updated_at: 5.0,
+            },
+        );
+        nodes.insert("public/soul".to_string(), children);
+
+        Node::sign_signed_souls(&mut nodes, &pair, 5.0)
+            .await
+            .expect("public souls are not an error");
+
+        assert_eq!(
+            nodes.get("public/soul").unwrap().get("plain").unwrap().value,
+            Value::Text("hello".into()),
+            "public writes must not be wrapped in an envelope"
+        );
+    }
+
+    /// The internal `_` leaf record is NOT signed — it never reaches the wire.
+    ///
+    /// `to_writer` skips any soul whose only child is `_`, so a signature over
+    /// that location would bind something no peer ever receives. Signing it is
+    /// harmless-looking and completely useless; this pins the skip.
+    #[tokio::test]
+    async fn signing_skips_the_internal_leaf_record() {
+        let pair = crate::sea::generate_pair().await.unwrap();
+        let root_soul = format!("~{}", pair.pub_key);
+
+        let mut nodes = BTreeMap::default();
+        let mut children = BTreeMap::default();
+        children.insert(
+            "_".to_string(),
+            NodeData {
+                value: Value::Text("SELF".into()),
+                updated_at: 9.0,
+            },
+        );
+        nodes.insert(root_soul.clone(), children);
+
+        Node::sign_signed_souls(&mut nodes, &pair, 9.0)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            nodes.get(&root_soul).unwrap().get("_").unwrap().value,
+            Value::Text("SELF".into()),
+            "the `_` leaf record is internal and must stay untouched"
+        );
+    }
 
     #[tokio::test]
     async fn test_node_new() {
