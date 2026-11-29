@@ -52,6 +52,26 @@ disagree.
 - **`m` as an object.** `SEA.certify` signs a JSON *object*, not a string.
   BEAM's verifier required a string and rejected every real certificate.
   `m` is now verified over the exact received bytes.
+- **Ciphertext encoding, and the key derived from it.** Three separate defects
+  on one path, each fatal on its own. `ct`/`iv`/`s` were emitted **URL-safe**, so
+  no Gun peer could decrypt a BEAM envelope (*"Could not decrypt"*); the AES key
+  was derived with `from_utf8_lossy` where Gun uses **Latin-1**, so on essentially
+  every random salt the two sides computed different keys; and decryption
+  **panicked** via `Nonce::from_slice` on any 15-byte peer nonce rather than
+  returning an error. BEAM now emits Gun's base64 alphabet and accepts both on
+  read.
+- **The auth passphrase proof.** `SEA.work` is the AES passphrase over the auth
+  blob, and BEAM disagreed with Gun on both of its inputs: the proof was emitted
+  URL-safe-unpadded, and the salt was handed to PBKDF2 as raw bytes where Gun
+  passes it through **Latin-1 → UTF-8**. On a random 9-byte salt that meant
+  essentially every proof differed, so `auth()` against a Gun-written record
+  failed and a BEAM-written auth blob would not open for Gun.
+- **The grant signature was never checked on the read path.** `accept_grant`
+  kept `m` and **discarded `s` without verifying it** — a grep for any verify
+  call in `user.rs` returned zero hits, so none of the three signatures
+  `grant()` produces was checked when the grant was accepted. Now verified
+  before the payload is decrypted, so a forged grant fails to open at all
+  rather than opening and being trusted.
 
 #### Fixed — certificate interoperability
 
@@ -153,6 +173,22 @@ envelope and the certificate are simultaneously present:
   Playwright 1.62.1 resolves 1234. The pin still selects a *full* chromium
   build, never the `chrome-headless-shell` that silently kills pages running
   wasm async runtimes.
+
+#### Security — FIXED: signed space was decided by the first character
+
+- **A second authentication bypass in the same classification code.**
+  `soul_space()` treated a soul as signed only when `~` was the **first
+  character**, so `abc~<victimpub>` classified as public space and was never
+  verified at all. A peer could therefore mint honestly-signed values under soul
+  names a Gun implementation resolves as belonging to somebody else.
+  Signed space is now **any soul containing `~`**, which is what Gun does.
+- **And the fail-closed half, in the same commit.** Once classification was
+  correct, values that had been reaching the permissive path — a plain string, a
+  link, a number — had nothing to verify and were still being admitted. True
+  signed space now refuses every non-envelope value outright; the msg required
+  either a recognised envelope or a bare ancestor link, and neither is optional.
+- **Both are pinned**, including a public-space control so a reject-everything
+  patch cannot pass.
 
 #### Security — FIXED: metadata-less frames were accepted into signed space
 
@@ -325,8 +361,14 @@ shape census is not a semantics census.**
   no longer describes the system, so it now asserts the property that IS true —
   new-format is refused at **any** key, so the legitimate case cannot be less
   rejected than the transplant. **`c6` (a soul of exactly `#`) was a separate
-  classification defect and is now CLOSED** — see the §8.18 entry below; it is
-  recorded here so the two are not conflated.
+  classification defect and is now CLOSED.** BEAM special-cased a node whose id
+  was exactly `#` and skipped **both** gates, so an unsigned write landed in a
+  node configured to refuse all public-space writes — on a false claim that Gun
+  relays these unverified, when Gun's `check.hash` refuses a hash mismatch.
+  Content-addressed souls now carry their own classification, reached after the
+  signed test, and are verified against the hash preimage *and* gated on public
+  space. Recorded here so the two are not conflated; the mechanism is
+  `docs/gun-parity-divergences.md` §8.18.
 - **The stronger fix landed in this release.** All five production write sites
   in `src/sea/user.rs` (`trust` · `secret` create · `grant` recipient · `grant`
   owner backup · `secret` write) route through
@@ -415,6 +457,30 @@ the value silently never crosses a peer boundary.
   production caller in this crate today (tests and doc examples only). This is
   the same unsigned-write class that R1/R2 closed on the main path, made loud
   so it cannot reappear unnoticed once a caller does arrive.
+
+#### Fixed — a HAM-dropped put hung the caller for thirty seconds
+
+A put that HAM judged stale never reached the adapter fan-out, and the drop path
+returned before emitting an ack. The caller therefore sat on the full 30 s
+`pending_puts` ceiling and then failed with a spurious *"put timed out"* — for a
+put that had been handled correctly and deliberately discarded.
+
+- The drop now acks, so a stale put resolves immediately instead of timing out.
+- **The staleness rule itself was wrong.** BEAM compared `updated_at <=
+  cached_at`; Gun's rule is the lexicographic equal-state comparison at
+  `root.js:134`. On equal states the two disagree about which value is stale,
+  which is precisely the case a conflict resolver exists to settle.
+
+#### Fixed — quorum and batch writes were invisible to their own node
+
+`put_quorum` and `batch_put` called `add_parent_nodes` and nothing else, so a
+write through either path was **visible to every ancestor while invisible to the
+node that owns the value** — `map()` on that node replayed nothing. Both now
+persist the leaf's own record, as `put` does.
+
+- **Why the existing test missed it:** it asserted through `once()`, which reads
+  `on()` — the subscription path, not `map()`. The value really was reachable
+  through one and absent through the other, and only one of them was tested.
 
 #### Breaking
 
