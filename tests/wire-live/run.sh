@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Layer 3: Live integration tests for BEAM ↔ Gun.js wire compatibility.
+# Layer 3: Live integration tests for BEAM <-> Gun.js wire compatibility.
 #
 # Usage:  ./run.sh
 #
@@ -15,7 +15,15 @@ if [ ! -d "node_modules" ]; then
   npm ci 2>/dev/null || npm install
 fi
 
+# The located-envelope acceptance probe runs FIRST and in its own process.
+# It asserts against a pristine Gun peer over raw WebSocket frames and exits
+# non-zero on any failure, so a regression in the ACL shows up here rather than
+# in a Rust test that cannot see the wire.
+echo "Running the located-envelope acceptance probe (pristine Gun peer)..."
+node _m_s_envelope_parity.mjs
+echo "  located-envelope probe: PASS"
+
 # Run the live integration tests
-echo "Running BEAM ↔ Gun.js live integration tests..."
+echo "Running BEAM <-> Gun.js live integration tests..."
 cd ../..
 cargo test --test wire_live -- --ignored
