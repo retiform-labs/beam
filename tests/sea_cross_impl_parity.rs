@@ -255,6 +255,130 @@ async fn direction_a_beam_signs_gun_verifies() {
 }
 
 // ---------------------------------------------------------------------------
+// Direction F1 -- BEAM's LOCATED envelope, executed through gun's pack+verify
+// ---------------------------------------------------------------------------
+//
+// THE defect this direction exists for:
+//
+//   BEAM signed the located object with `>` rendered by serde, which prints an
+//   integral `f64` as `1764331200000.0`. Gun's `SEA.opt.pack` rebuilds `>` as a
+//   JS NUMBER and stringifies it as `1764331200000`. Different bytes, different
+//   SHA-256, so `SEA.verify` throws `Signature did not match.` and EVERY write
+//   whose state happened to be integral was refused by every real peer.
+//
+// `utils::next_state()` returns the raw millisecond on its first call in a given
+// millisecond and only subdivides on collisions, so the integral case is the
+// COMMON case, not an edge.
+//
+// # Three arms, and the control is not optional
+//
+// `integral` -- the pre-fix failure. Must be ACCEPTED.
+// `fractional` -- agreed accidentally before the fix. Must STILL be accepted;
+//   without it, a fix that mangled every state would pass the integral arm.
+// `control` -- gun signs its own located object and gun verifies it. If this
+//   row fails the harness is broken and neither BEAM row means anything. That
+//   is the arm whose absence produced two earlier all-refused tables that read
+//   as findings.
+//
+// A test with no passing control is worthless, and this one names its control
+// in the assertion text so a future reader cannot quietly drop it.
+
+/// Run one located-envelope round trip through gun's `pack` + `verify`.
+///
+/// ⚠️ `pub` IS REQUIRED and its absence fails SILENTLY. `SEA.verify(packed,
+/// req.pub)` reads `.pub` off its second argument; with `undefined` the
+/// property access throws inside gun's own try/catch, `verify` returns
+/// `undefined`, and the verdict comes back `accepted:false, threw:null` --
+/// which reads exactly like a signature failure. Dropping it here reproduced,
+/// in Rust, the identical hand-transcription bug that made two earlier probe
+/// runs report an all-refused table. The control arm is what caught it.
+fn gun_verdict(
+    pub_key: &str,
+    soul: &str,
+    key: &str,
+    payload: &Value,
+    envelope_text: &str,
+    state: f64,
+) -> Value {
+    run_probe(&json!({
+        "op": "verify_located",
+        "pub": pub_key,
+        "soul": soul,
+        "key": key,
+        "payload": payload,
+        "envelope_text": envelope_text,
+        "state": state,
+    }))
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
+async fn direction_f1_gun_accepts_beam_located_envelope() {
+    let (pub_key, priv_key) = gun_pair();
+    let pair = signing_pair(&pub_key, &priv_key);
+    let soul = format!("~{pub_key}");
+    let key = "k";
+    let payload = json!({ "hello": "world" });
+
+    // -- CONTROL: gun signs the located object, gun verifies it ---------------
+    let control_state = 1_764_331_200_000.0_f64;
+    let control = run_probe(&json!({
+        "op": "sign_located",
+        "pub": pub_key,
+        "priv": priv_key,
+        "soul": soul,
+        "key": key,
+        "payload": payload,
+        "state": control_state,
+    }));
+    let control_sig = control["s"].as_str().expect("control s").to_string();
+    let mut control_env_map = serde_json::Map::new();
+    control_env_map.insert(":".to_string(), payload.clone());
+    control_env_map.insert("~".to_string(), json!(control_sig));
+    let control_env = Value::Object(control_env_map).to_string();
+    let control_verdict =
+        gun_verdict(&pub_key, &soul, key, &payload, &control_env, control_state);
+    assert_eq!(
+        control_verdict["accepted"],
+        json!(true),
+        "CONTROL FAILED: gun could not verify a gun signature. The harness is broken and the \
+         BEAM rows below are not evidence. probe said: {control_verdict}"
+    );
+
+    // -- ARM 1: INTEGRAL state, the pre-fix failure --------------------------
+    let integral_state = 1_764_331_200_000.0_f64;
+    let env_integral = beam::sea::sign_value_at(&payload, &pair, &soul, key, integral_state)
+        .await
+        .expect("BEAM sign_value_at");
+    let beam::types::Value::Text(text) = env_integral else {
+        panic!("sign_value_at must produce Value::Text")
+    };
+    let verdict = gun_verdict(&pub_key, &soul, key, &payload, &text, integral_state);
+    assert_eq!(
+        verdict["accepted"],
+        json!(true),
+        "GUN REFUSED a BEAM integral-state envelope. This is F1: the preimage must render \
+         `>` as `1764331200000`, never `1764331200000.0`. envelope: {text} probe: {verdict}"
+    );
+
+    // -- ARM 2: FRACTIONAL state, must not regress ---------------------------
+    let frac_state = 1_764_331_200_000.001_f64;
+    let env_frac = beam::sea::sign_value_at(&payload, &pair, &soul, key, frac_state)
+        .await
+        .expect("BEAM sign_value_at (fractional)");
+    let beam::types::Value::Text(frac_text) = env_frac else {
+        panic!("sign_value_at must produce Value::Text")
+    };
+    let frac_verdict = gun_verdict(&pub_key, &soul, key, &payload, &frac_text, frac_state);
+    assert_eq!(
+        frac_verdict["accepted"],
+        json!(true),
+        "GUN REFUSED a BEAM fractional-state envelope, which verified BEFORE this fix. \
+         The canonicalisation has over-reached. envelope: {frac_text} probe: {frac_verdict}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Direction B -- gun.js signs, BEAM verifies
 // ---------------------------------------------------------------------------
 

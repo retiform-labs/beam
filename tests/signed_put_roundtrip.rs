@@ -209,6 +209,74 @@ async fn signed_link_from_another_location_is_refused() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// F1 — an INTEGRAL state round-trips through the real writer and the real gate
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// `sign_value_at` is the single production signing entry point
+// (`Node::put_inner` -> `put_signed_json` -> here), and the tests above all use
+// a state of `1_700_000_000_000.0` -- which happens to be integral, so they
+// already exercise F1 by construction. This test exists to make that explicit
+// rather than incidental, because the defect is invisible whenever the state
+// happens to be fractional.
+//
+// Three things are asserted, and each is a different claim:
+//
+//   1. The preimage carries `>` as `1700000000000`, with no `.0`. That is the
+//      byte form a real gun peer hashes.
+//   2. The emitted frame VERIFIES through `Message::try_from` -- the same gate a
+//      peer's frame passes through.
+//   3. The wire itself still spells the state as serde does. The wire format
+//      was deliberately NOT changed, so this pins the boundary: the fix is in
+//      the PREIMAGE only, and a future "tidy-up" that starts writing the
+//      canonical form onto the wire has changed the protocol and must say so.
+#[tokio::test]
+async fn f1_integral_state_round_trips_through_writer_and_gate() {
+    let pair = sea::generate_pair().await.unwrap();
+    let soul = format!("~{}", pair.pub_key);
+    let payload = json!({ "hello": "world" });
+    let state = 1_700_000_000_000.0_f64;
+
+    // (1) the preimage, byte-for-byte.
+    let preimage = beam::sea::located_preimage(&soul, "k", &payload, state);
+    assert!(
+        preimage.ends_with(r##"">":1700000000000}"##),
+        "the `>` segment must render without `.0`; got: {preimage}"
+    );
+    assert!(
+        !preimage.contains(".0}"),
+        "a trailing `.0` is the F1 defect; got: {preimage}"
+    );
+
+    // (2) the writer's own output verifies through the gate.
+    let signed = sea::sign_value_at(&payload, &pair, &soul, "k", state)
+        .await
+        .expect("sign_value_at");
+    let text = match signed {
+        Value::Text(t) => t,
+        other => panic!("sign_value_at must produce Value::Text, got {other:?}"),
+    };
+    let frame = json!({
+        "put": {
+            soul.clone(): {
+                "_": { "#": soul, ">": { "k": state } },
+                "k": text,
+            },
+        },
+        "#": "f1-integral-msg"
+    });
+    let wire = serde_json::to_string(&frame).unwrap();
+    Message::try_from(&wire, Addr::noop(), false)
+        .expect("the writer's own integral-state frame must pass the gate");
+
+    // (3) the WIRE spelling is unchanged -- serde still writes `...000.0`.
+    assert!(
+        wire.contains("1700000000000.0"),
+        "the wire format must be UNCHANGED by this fix (zero compatibility risk); \
+         if the canonical form has leaked onto the wire, the protocol changed. wire: {wire}"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // THE DECISIVE TEST — a REAL `User::grant()` frame through the REAL gate
 // ═══════════════════════════════════════════════════════════════════════════
 //
