@@ -828,15 +828,22 @@ mod tests {
 
         assert!(owner_text.is_some(), "owner backup copy should exist");
 
-        // Verify it's a signed payload {m,s}
+        // The backup is an old-format LOCATION envelope: `:` payload, `~`
+        // signature binding `{#soul, .key, :payload, >state}`. NOT the retired
+        // `{m,s}` shape, whose signature bound the payload only and could not
+        // say where the value belonged.
         let parsed: JsonValue = serde_json::from_str(&owner_text.unwrap()).unwrap();
         assert!(
-            parsed.get("m").is_some(),
-            "backup should be signed payload with m"
+            parsed.get(":").is_some() && parsed.get("~").is_some(),
+            "backup must be an old-format {{':','~'}} location envelope, got {parsed}"
         );
         assert!(
-            parsed.get("s").is_some(),
-            "backup should be signed payload with s"
+            parsed.get("m").is_none(),
+            "backup must not be the retired {{m,s}} shape"
+        );
+        assert!(
+            parsed[":"].is_object(),
+            "backup payload must be the enc OBJECT, not a string of one"
         );
     }
 
@@ -869,8 +876,8 @@ mod tests {
             .expect("secret should be stored");
 
         let outer: JsonValue = serde_json::from_str(&stored).unwrap();
-        let msg = outer["m"].as_str().expect("m should be string");
-        let enc: JsonValue = serde_json::from_str(msg).unwrap();
+        // Old-format location envelope: the encrypted object lives at `:`.
+        let enc: JsonValue = outer[":"].clone();
 
         let epub = pair.epub_key.as_ref().unwrap();
         let dh = secret(epub, &pair).await.unwrap();
@@ -952,8 +959,8 @@ mod tests {
 
         // Verify Bob's recovered secret !== Alice's self-encrypted data (different things)
         let outer: JsonValue = serde_json::from_str(&self_enc.unwrap()).unwrap();
-        let msg = outer["m"].as_str().expect("m should be string");
-        let enc: JsonValue = serde_json::from_str(msg).unwrap();
+        // Old-format location envelope: the encrypted object lives at `:`.
+        let enc: JsonValue = outer[":"].clone();
 
         let epub = alice_pair.epub_key.as_ref().unwrap();
         let dh = secret(epub, &alice_pair).await.unwrap();

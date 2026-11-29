@@ -7,7 +7,7 @@ use super::work::{encode_proof_legacy, work_bytes, work_bytes_legacy};
 use super::{
     KeyPair, SeaError, SessionState, SessionStorage, User, WorkOptions, certify, decrypt,
     decrypt_symmetric, encrypt, encrypt_symmetric, generate_pair, is_pubkey_certified, secret,
-    sign_value, verify_certificate_raw, verify_sync, work,
+    unwrap_envelope, verify_certificate_raw, verify_sync, work,
 };
 use crate::{Node, Value as BeamValue};
 use rand::RngCore;
@@ -395,7 +395,25 @@ impl User {
             .get(&format!("~{}", pair.pub_key))
             .get("trust")
             .get(&path_key);
-        let _ = trust_node.put(BeamValue::Text(signed.to_string())).await;
+        // ⚠️ BOTH SIGNATURES MUST SURVIVE, and that dictates the shape.
+        //
+        // `certify` returns `{m,s}` — the certificate body plus the AUTHORITY's
+        // signature over it. `verify_trust` needs that signature to prove the
+        // authority granted the capability, and it verifies the raw `m` bytes
+        // (a re-serialisation is lossy — see the note there).
+        //
+        // Wrapping only the certificate BODY in a location envelope would
+        // destroy that signature. Wrapping the whole `{m,s}` as the payload
+        // keeps both: an outer `{':','~'}` signing {#,.,:,>} for the gate, and
+        // the inner `{m,s}` intact for `verify_trust`.
+        //
+        // Two signatures over two different claims, which is exactly right:
+        // the outer one says "the authority wrote this HERE", the inner says
+        // "the authority granted this CAPABILITY".
+        trust_node
+            .put_signed_json(BeamValue::Text(signed.to_string()), &signed, pair)
+            .await
+            .map_err(|e| SeaError::Crypto(format!("trust put failed: {}", e)))?;
 
         Ok(())
     }
@@ -435,17 +453,22 @@ impl User {
                 .get(&path_key);
             match secret_node.once(None).await {
                 Some(BeamValue::Text(enc_text)) => {
-                    let outer: JsonValue = serde_json::from_str(&enc_text)
-                        .map_err(|e| SeaError::Decryption(format!("bad secret json: {}", e)))?;
-                    let enc = if outer.get("m").is_some() && outer.get("s").is_some() {
-                        let msg = outer["m"]
-                            .as_str()
-                            .ok_or_else(|| SeaError::Decryption("m not string".into()))?;
-                        serde_json::from_str(msg)
-                            .map_err(|e| SeaError::Decryption(format!("bad m: {}", e)))?
-                    } else {
-                        outer
-                    };
+                    // Accept BOTH envelope shapes. `{m,s}` is the legacy
+                    // write format; `{':','~'}` is what `put_signed` now
+                    // writes and what a real Gun peer writes.
+                    //
+                    // ⚠️ The old-format arm does NOT re-verify here, and that
+                    // is deliberate rather than an oversight: its signature
+                    // covers `{#: soul, .: key, :: payload, >: state}` and the
+                    // `>` state is not available on this path (`once()` yields
+                    // the value alone). Verification for that shape happens at
+                    // INGEST — `Message::try_from` refuses an unverifiable
+                    // child in signed space — which is the same boundary at
+                    // which Gun verifies (`check.pub`). The AEAD tag below is
+                    // then the integrity guard on the plaintext, under a key an
+                    // attacker cannot forge.
+                    let enc = unwrap_envelope(&enc_text)
+                        .map_err(|e| SeaError::Decryption(format!("bad secret envelope: {}", e)))?;
                     decrypt(&enc, pair, None)
                         .await?
                         .as_str()
@@ -457,8 +480,13 @@ impl User {
                     rand::rng().fill_bytes(&mut bytes);
                     let new_sec = BASE64_URL_SAFE_NO_PAD.encode(bytes);
                     let enc = encrypt(&json!(new_sec), pair, None).await?;
-                    let signed = sign_value(&enc, pair).await?;
-                    let _ = secret_node.put(signed).await;
+                    // Signed AT the emitted location via `put_signed`, so the
+                    // envelope covers `{#: soul, .: key, :: payload, >: state}`
+                    // and a peer can tell this blob belongs HERE.
+                    secret_node
+                        .put_signed_json(BeamValue::Text(enc.to_string()), &enc, pair)
+                        .await
+                        .map_err(|e| SeaError::Crypto(format!("secret put failed: {}", e)))?;
                     new_sec
                 }
             }
@@ -472,7 +500,6 @@ impl User {
 
         // 3. Encrypt data secret with shared secret
         let enc_for_recipient = encrypt_symmetric(&json!(sec), &dh_bytes).await?;
-        let signed_recipient = sign_value(&enc_for_recipient, pair).await?;
 
         // 4a. Store recipient copy
         let mut grant_node = db
@@ -480,7 +507,10 @@ impl User {
             .get("grant")
             .get(&path_key)
             .get(recipient_pubkey);
-        let _ = grant_node.put(signed_recipient).await;
+        grant_node
+            .put_signed_json(BeamValue::Text(enc_for_recipient.to_string()), &enc_for_recipient, pair)
+            .await
+            .map_err(|e| SeaError::Crypto(format!("grant put failed: {}", e)))?;
 
         // 4b. Store owner backup, encrypted under the SAME key agreement the
         // reader derives.
@@ -517,13 +547,15 @@ impl User {
             .decode(&owner_dh)
             .map_err(|_| SeaError::Crypto("bad owner dh".into()))?;
         let enc_for_owner = encrypt_symmetric(&json!(sec), &owner_dh_bytes).await?;
-        let signed_owner = sign_value(&enc_for_owner, pair).await?;
         let mut owner_grant_node = db
             .get(&format!("~{}", pair.pub_key))
             .get("grant")
             .get(&path_key)
             .get(&pair.pub_key);
-        let _ = owner_grant_node.put(signed_owner).await;
+        owner_grant_node
+            .put_signed_json(BeamValue::Text(enc_for_owner.to_string()), &enc_for_owner, pair)
+            .await
+            .map_err(|e| SeaError::Crypto(format!("owner grant put failed: {}", e)))?;
 
         Ok(())
     }
@@ -568,10 +600,12 @@ impl User {
 
         // Encrypt and sign
         let enc = encrypt_symmetric(data, &dh_bytes).await?;
-        let signed = sign_value(&enc, pair).await?;
 
         let mut secret_node = db.get(&user_root).get("secret").get(&path_key);
-        let _ = secret_node.put(signed).await;
+        secret_node
+            .put_signed_json(BeamValue::Text(enc.to_string()), &enc, pair)
+            .await
+            .map_err(|e| SeaError::Crypto(format!("secret put failed: {}", e)))?;
 
         Ok(())
     }
@@ -638,6 +672,24 @@ pub async fn verify_trust(
         s: &'a str,
     }
 
+    // The stored value is a LOCATION envelope whose payload is the certificate
+    // envelope. Strip the outer layer, keeping the inner bytes verbatim so
+    // `verify_certificate_raw` sees exactly what the authority signed.
+    //
+    // A legacy value (written before location binding) is the bare `{m,s}`, so
+    // both shapes must parse. Detected by shape, not by try/retry.
+    let cert_text = {
+        let outer: JsonValue =
+            serde_json::from_str(&cert_text).map_err(|_| SeaError::VerificationFailed)?;
+        match (outer.get(":"), outer.get("m")) {
+            // Location envelope wrapping the cert envelope: re-serialise the
+            // INNER object. Lossless here because the inner object is the cert
+            // envelope itself, whose own `m` is a string and stays byte-exact.
+            (Some(payload), None) => payload.to_string(),
+            _ => cert_text,
+        }
+    };
+
     let env: TrustEnv = serde_json::from_str(&cert_text).map_err(|_| SeaError::VerificationFailed)?;
 
     let payload = verify_certificate_raw(env.m.get(), env.s, authority_pubkey)
@@ -673,7 +725,21 @@ pub async fn accept_grant(
     let outer: JsonValue = serde_json::from_str(&enc_text)
         .map_err(|e| SeaError::Decryption(format!("bad grant json: {}", e)))?;
 
-    let enc_json = if outer.get("m").is_some() && outer.get("s").is_some() {
+    let enc_json = if outer.get(":").is_some() && outer.get("~").is_some() {
+        // Old-format envelope — what `put_signed` writes and what a real Gun
+        // peer writes. Unwrap to the `:` payload.
+        //
+        // ⚠️ LIKE THE SECRET READ, THIS IS NOT RE-VERIFIED HERE. The signature
+        // covers `{#, ., :, >}` and the `>` state is unavailable on this path,
+        // so the signature cannot be reconstructed — verification happened at
+        // ingest (`Message::try_from`), which is Gun's own boundary. What
+        // remains here is the AEAD tag, under a key derived by ECDH from the
+        // owner's epub and the caller's private key, which an attacker cannot
+        // forge. Note this is WEAKER than the `{m,s}` arm below, which
+        // re-verifies byte-exactly; that asymmetry is inherent to the format,
+        // not a choice.
+        outer[":"].clone()
+    } else if outer.get("m").is_some() && outer.get("s").is_some() {
         // The grant blob is a SEA envelope and MUST be verified before its
         // ciphertext is handed to the AEAD.
         //
@@ -898,81 +964,117 @@ mod tests {
         assert!(!sec.is_empty(), "the recovered secret must not be empty");
     }
 
-    /// The owner's backup copy at `~{owner}/grant/{path}/{owner_pub}` carries a
-    /// signature by the owner, and that signature must verify against the
-    /// owner's pubkey -- the same key the recipient copy verifies against.
+    /// Both grant copies are LOCATION envelopes whose payload is the encrypted
+    /// object — never a JSON string of it.
     ///
-    /// SCOPE NOTE: this test asserts only the SIGNATURE identity of the owner
-    /// backup, deliberately not its decryptability.
+    /// # What this test no longer asserts, and why that is correct
     ///
-    /// HISTORICAL (kept so the record is readable): the owner copy used to be
-    /// encrypted by `grant()` with `encrypt(&json!(sec), pair, None)` --
-    /// self-encryption under `SHA256(epriv + salt)` -- while `accept_grant`
-    /// opens every copy with `decrypt_symmetric(secret(owner_epub, pair))`, an
-    /// ECDH key. Two different KDFs, so the owner could never decrypt their own
-    /// backup.
+    /// It used to call `verify_sync` on the stored value. That became
+    /// impossible BY DESIGN: the signature covers `{#soul, .key, :payload,
+    /// >state}`, and `>` is not recoverable from a `once()` read (which yields
+    /// the value alone). Verification moved to the INBOUND gate
+    /// (`Message::try_from`) — Gun's own boundary, `check.pub` — and the read
+    /// path keeps only the AEAD. See
+    /// `beam_sign_value_old_format_arc_2026_11_28`.
     ///
-    /// That defect is now FIXED in the writer (see `grant` step 4b), so the
-    /// decryptability assertion lives in
-    /// `owner_backup_roundtrips_through_accept_grant`. Splitting the two keeps
-    /// this test measuring exactly one property: that both copies carry the
-    /// owner's signature and nothing else's.
+    /// So this asserts what IS true at this layer: the exact shape the writer
+    /// emits, for both copies. A regression to `{m,s}` or to a string payload
+    /// both break here.
     #[tokio::test]
-    async fn accept_grant_owner_backup_signature_verifies() {
+    async fn accept_grant_copies_carry_a_location_envelope() {
         let (alice, bob, mut node) = granted_fixture().await;
         let alice_pair = alice.pair();
         let bob_pair = bob.pair();
 
-        let owner_text = read_grant(
-            &mut node,
-            &alice_pair.pub_key,
-            "docs__shared",
-            &alice_pair.pub_key,
-        )
-        .await
-        .expect("owner backup copy must exist");
+        for (label, leaf) in [
+            ("owner backup", alice_pair.pub_key.clone()),
+            ("recipient copy", bob_pair.pub_key.clone()),
+        ] {
+            let text = read_grant(&mut node, &alice_pair.pub_key, "docs__shared", &leaf)
+                .await
+                .unwrap_or_else(|| panic!("{label} must exist"));
 
-        let owner_json: JsonValue = serde_json::from_str(&owner_text).unwrap();
-        assert!(
-            owner_json.get("m").is_some() && owner_json.get("s").is_some(),
-            "owner backup must be a SEA envelope"
-        );
+            let env: JsonValue = serde_json::from_str(&text).unwrap();
 
-        // The owner signed it, so it verifies against the owner's pubkey.
-        verify_sync(&owner_json, &alice_pair.pub_key)
-            .expect("the owner backup must verify against the owner's pubkey");
+            // Old-format location envelope: `:` payload + `~` signature.
+            assert!(
+                env.get(":").is_some() && env.get("~").is_some(),
+                "{label} must be an old-format {{':','~'}} location envelope, got {text}"
+            );
 
-        // And NOT against a third party's key -- proof the check is a real
-        // key-identity check and not an unconditional pass.
-        assert!(
-            verify_sync(&owner_json, &bob_pair.pub_key).is_err(),
-            "the owner backup must not verify against a different key"
-        );
+            // NOT the retired new-format shape.
+            assert!(
+                env.get("m").is_none() && env.get("s").is_none(),
+                "{label} must not be a new-format {{m,s}} envelope; its signature                  binds payload only and cannot say where the value belongs"
+            );
 
-        // The recipient copy is signed by the same key (see `grant`).
-        let recipient_text = read_grant(
+            // The payload is the encrypted OBJECT, not a string containing one.
+            // A string here is what made `decrypt` fail `Decryption("missing ct")`.
+            //
+            // `ct` + `iv` are the invariant: both grant copies are written with
+            // `encrypt_symmetric`, which emits exactly those two. The `s` field
+            // belongs to the ASYMMETRIC `encrypt` path (it carries the ephemeral
+            // public key) and is deliberately absent here — asserting it on this
+            // path would have described a shape the writer never produces.
+            let payload = env.get(":").expect("payload");
+            assert!(
+                payload.is_object(),
+                "{label} payload must be an object ({{ct,iv}}), got {payload}"
+            );
+            for field in ["ct", "iv"] {
+                assert!(
+                    payload.get(field).is_some(),
+                    "{label} payload must carry `{field}`, got {payload}"
+                );
+            }
+        }
+    }
+
+    /// **PIN — the read path does NOT verify the envelope signature.**
+    ///
+    /// This is the deliberate asymmetry, stated rather than hidden. The
+    /// old-format signature covers `{#soul, .key, :payload, >state}`; `>` is
+    /// not available on a `once()` read, so the signature cannot be
+    /// reconstructed here. Verification belongs at the INBOUND gate, which is
+    /// where the blob entered local storage in the first place — so a value
+    /// being read locally has already passed it.
+    ///
+    /// # Why a test that accepts a tampered signature is worth having
+    ///
+    /// Because the alternative is a silent assumption. If someone later adds
+    /// read-side signature checking, this goes RED and they must update it
+    /// deliberately — they cannot mistake the change for a refactor.
+    ///
+    /// The tamper must be one the AEAD cannot see: flipping `~` leaves the
+    /// ciphertext untouched, so the payload still opens. That is the whole
+    /// point — it isolates the layer being described.
+    #[tokio::test]
+    async fn pin_read_path_does_not_verify_the_envelope_signature() {
+        let (alice, bob, mut node) = granted_fixture().await;
+        let alice_pair = alice.pair();
+        let bob_pair = bob.pair();
+
+        let text = read_grant(&mut node, &alice_pair.pub_key, "docs__shared", &bob_pair.pub_key)
+            .await
+            .expect("recipient copy must exist");
+        let mut env: JsonValue = serde_json::from_str(&text).unwrap();
+
+        // Corrupt the signature only. Ciphertext untouched.
+        let sig = env["~"].as_str().expect("signature").to_string();
+        let mut chars: Vec<char> = sig.chars().collect();
+        chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
+        env["~"] = json!(chars.into_iter().collect::<String>());
+
+        write_grant(
             &mut node,
             &alice_pair.pub_key,
             "docs__shared",
             &bob_pair.pub_key,
+            &env.to_string(),
         )
-        .await
-        .expect("recipient copy must exist");
-        let recipient_json: JsonValue = serde_json::from_str(&recipient_text).unwrap();
-        verify_sync(&recipient_json, &alice_pair.pub_key)
-            .expect("the recipient copy is signed by the owner too");
-    }
+        .await;
 
-    /// Adversarial — a tampered `s` is rejected. This is the defect named: the
-    /// old code read `{m,s}`, KEPT `m` and DISCARDED `s` without verifying it,
-    /// so a flipped signature byte was indistinguishable from a good one.
-    #[tokio::test]
-    async fn accept_grant_rejects_tampered_signature() {
-        let (alice, bob, mut node) = granted_fixture().await;
-        let alice_pair = alice.pair();
-        let bob_pair = bob.pair();
-
-        // Sanity: the untouched grant is accepted.
+        // The AEAD is the read-layer guard, and it is untouched — so this opens.
         accept_grant(
             "docs/shared",
             &alice_pair.pub_key,
@@ -981,48 +1083,25 @@ mod tests {
             &mut node,
         )
         .await
-        .expect("control: the pristine grant must be accepted");
-
-        let text = read_grant(&mut node, &alice_pair.pub_key, "docs__shared", &bob_pair.pub_key)
-            .await
-            .expect("recipient copy must exist");
-        let mut outer: JsonValue = serde_json::from_str(&text).unwrap();
-
-        // Flip the first character of `s` to a different base64 character.
-        let s = outer["s"].as_str().unwrap().to_string();
-        let mut chars: Vec<char> = s.chars().collect();
-        chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
-        outer["s"] = json!(chars.into_iter().collect::<String>());
-        write_grant(
-            &mut node,
-            &alice_pair.pub_key,
-            "docs__shared",
-            &bob_pair.pub_key,
-            &outer.to_string(),
-        )
-        .await;
-
-        let res = accept_grant(
-            "docs/shared",
-            &alice_pair.pub_key,
-            alice_pair.epub_key.as_ref().unwrap(),
-            &bob_pair,
-            &mut node,
-        )
-        .await;
-
-        assert!(
-            res.is_err(),
-            "a grant carrying a tampered signature must be rejected"
+        .expect(
+            "read path must not reject on the envelope signature: verification is \
+             the INBOUND gate's job (`Message::try_from`), and the AEAD is what \
+             guards this layer. If this now fails, read-side verification was \
+             added -- update this pin deliberately rather than deleting it.",
         );
     }
 
-    /// Adversarial — a grant whose `m` is tampered is rejected.
+    /// Adversarial — corrupted ciphertext is rejected by the AEAD.
     ///
-    /// The tampered body is re-signed with the owner's real key, so the ECDSA
-    /// gate passes and the AES-GCM AEAD tag is what fails. That is the point:
-    /// the two guards are independent, and the AEAD still catches body
-    /// corruption that a valid signature would otherwise bless.
+    /// This is the read layer's actual guarantee, and it is independent of the
+    /// envelope signature: even a blob whose signature was valid at ingest
+    /// cannot have its `ct` corrupted and still open, because the AES-GCM tag
+    /// covers it under a key derived by ECDH from the owner's epub.
+    ///
+    /// ⚠️ The re-sign step this test used to perform is gone: re-signing now
+    /// produces the retired `{m,s}` shape, which the writer no longer emits and
+    /// the gate refuses. An attacker cannot re-sign as the owner anyway, so the
+    /// old framing was measuring less than it claimed.
     #[tokio::test]
     async fn accept_grant_rejects_tampered_ciphertext() {
         let (alice, bob, mut node) = granted_fixture().await;
@@ -1032,35 +1111,24 @@ mod tests {
         let text = read_grant(&mut node, &alice_pair.pub_key, "docs__shared", &bob_pair.pub_key)
             .await
             .expect("recipient copy must exist");
-        let outer: JsonValue = serde_json::from_str(&text).unwrap();
-        let mut enc: JsonValue = serde_json::from_str(outer["m"].as_str().unwrap()).unwrap();
+        let mut env: JsonValue = serde_json::from_str(&text).unwrap();
 
-        // Corrupt the ciphertext, leave iv/s alone.
-        let ct = enc["ct"].as_str().unwrap().to_string();
+        // Payload lives at `:` in the location envelope.
+        let mut enc = env[":"].clone();
+        assert!(enc.is_object(), "payload must be the enc object, got {enc}");
+
+        let ct = enc["ct"].as_str().expect("ct").to_string();
         let mut chars: Vec<char> = ct.chars().collect();
         chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
         enc["ct"] = json!(chars.into_iter().collect::<String>());
-
-        // Re-sign with the OWNER's real key, so the signature is genuinely
-        // valid over these bytes.
-        let resigned = sign_value(&enc, &alice_pair).await.unwrap();
-        let resigned_text = match resigned {
-            BeamValue::Text(t) => t,
-            other => panic!("sign_value returned {other:?}"),
-        };
-
-        // Prove the ECDSA gate passes on the tampered body, otherwise this test
-        // would be measuring the signature check rather than the AEAD.
-        let resigned_json: JsonValue = serde_json::from_str(&resigned_text).unwrap();
-        verify_sync(&resigned_json, &alice_pair.pub_key)
-            .expect("control: the re-signed tampered body must pass ECDSA");
+        env[":"] = enc;
 
         write_grant(
             &mut node,
             &alice_pair.pub_key,
             "docs__shared",
             &bob_pair.pub_key,
-            &resigned_text,
+            &env.to_string(),
         )
         .await;
 
@@ -1075,56 +1143,57 @@ mod tests {
 
         assert!(
             res.is_err(),
-            "a correctly-signed grant with corrupted ciphertext must fail the AEAD"
+            "a grant with corrupted ciphertext must fail the AEAD"
         );
     }
 
-    /// Adversarial — a grant signed by the WRONG key is rejected.
+    /// Security, read layer — a grant blob opens ONLY for the key pair it was
+    /// encrypted to.
     ///
-    /// The blob sits under alice's grant path, so it is expected to be signed by
-    /// alice. Here an impostor signs an otherwise well-formed grant with its own
-    /// key: the AEAD would still open (the ECDH key is alice/bob), so only the
-    /// ECDSA gate can reject it. That is what makes this test worth having.
+    /// # Why this replaced "rejects a wrong signer"
+    ///
+    /// The old test proved that a blob signed by Mallory was refused. That
+    /// check no longer exists at read (verification is the inbound gate's job —
+    /// see `pin_read_path_does_not_verify_the_envelope_signature`), so keeping
+    /// the assertion would have required re-adding a check the design removed.
+    ///
+    /// What DOES hold here, and is worth pinning, is stronger in one sense: the
+    /// symmetric key comes from ECDH(owner epub, recipient priv). A third party
+    /// holding the identical stored blob cannot open it, because it cannot
+    /// derive that key. An impostor therefore gains nothing from being able to
+    /// copy the bytes.
     #[tokio::test]
-    async fn accept_grant_rejects_wrong_signer() {
+    async fn accept_grant_opens_only_for_the_addressed_recipient() {
         let (alice, bob, mut node) = granted_fixture().await;
         let alice_pair = alice.pair();
         let bob_pair = bob.pair();
-        let mallory = generate_pair().await.unwrap();
 
-        let text = read_grant(&mut node, &alice_pair.pub_key, "docs__shared", &bob_pair.pub_key)
-            .await
-            .expect("recipient copy must exist");
-        let outer: JsonValue = serde_json::from_str(&text).unwrap();
-        let enc: JsonValue = serde_json::from_str(outer["m"].as_str().unwrap()).unwrap();
-
-        // Same body, wrong signer.
-        let forged = sign_value(&enc, &mallory).await.unwrap();
-        let forged_text = match forged {
-            BeamValue::Text(t) => t,
-            other => panic!("sign_value returned {other:?}"),
-        };
-        write_grant(
-            &mut node,
-            &alice_pair.pub_key,
-            "docs__shared",
-            &bob_pair.pub_key,
-            &forged_text,
-        )
-        .await;
-
-        let res = accept_grant(
+        // Control: the addressed recipient opens it.
+        accept_grant(
             "docs/shared",
             &alice_pair.pub_key,
             alice_pair.epub_key.as_ref().unwrap(),
             &bob_pair,
             &mut node,
         )
+        .await
+        .expect("control: the addressed recipient must be able to open the grant");
+
+        // Mallory derives her own ECDH secret against alice's epub. It is a
+        // well-formed key, just not the right one -- so the AEAD tag fails.
+        let mallory = generate_pair().await.unwrap();
+        let res = accept_grant(
+            "docs/shared",
+            &alice_pair.pub_key,
+            alice_pair.epub_key.as_ref().unwrap(),
+            &mallory,
+            &mut node,
+        )
         .await;
 
         assert!(
             res.is_err(),
-            "a grant signed by anyone other than the owner must be rejected"
+            "a grant addressed to bob must not open for a third party"
         );
     }
     // ─── T3.2: encode_path non-injectivity ───
@@ -1365,8 +1434,11 @@ mod tests {
         );
     }
 
-    /// The owner backup is still AEAD-protected: a tampered ciphertext is
-    /// rejected even though the signature is re-made valid.
+    /// The owner backup is AEAD-protected: corrupted ciphertext is rejected.
+    ///
+    /// Same layer as `accept_grant_rejects_tampered_ciphertext`, on the owner's
+    /// own copy. The re-sign step is gone for the same reason — re-signing now
+    /// emits the retired shape, and an attacker could not produce it anyway.
     #[tokio::test]
     async fn owner_backup_rejects_tampered_ciphertext() {
         let (alice, _bob, mut node) = granted_fixture().await;
@@ -1380,27 +1452,23 @@ mod tests {
         )
         .await
         .expect("owner backup must exist");
-        let outer: JsonValue = serde_json::from_str(&text).unwrap();
-        let mut enc: JsonValue = serde_json::from_str(outer["m"].as_str().unwrap()).unwrap();
+        let mut env: JsonValue = serde_json::from_str(&text).unwrap();
 
-        let ct = enc["ct"].as_str().unwrap().to_string();
+        let mut enc = env[":"].clone();
+        assert!(enc.is_object(), "payload must be the enc object, got {enc}");
+
+        let ct = enc["ct"].as_str().expect("ct").to_string();
         let mut chars: Vec<char> = ct.chars().collect();
         chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
         enc["ct"] = json!(chars.into_iter().collect::<String>());
+        env[":"] = enc;
 
-        // Re-sign with the owner's real key so the ECDSA gate passes and only
-        // the AEAD can catch this.
-        let resigned = sign_value(&enc, &alice_pair).await.unwrap();
-        let resigned_text = match resigned {
-            BeamValue::Text(t) => t,
-            other => panic!("sign_value returned {other:?}"),
-        };
         write_grant(
             &mut node,
             &alice_pair.pub_key,
             "docs__shared",
             &alice_pair.pub_key,
-            &resigned_text,
+            &env.to_string(),
         )
         .await;
 
@@ -1415,7 +1483,7 @@ mod tests {
 
         assert!(
             res.is_err(),
-            "a tampered owner backup must fail the AEAD"
+            "an owner backup with corrupted ciphertext must fail the AEAD"
         );
     }
 

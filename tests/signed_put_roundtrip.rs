@@ -198,3 +198,191 @@ async fn signed_link_from_another_location_is_refused() {
         "a signature bound to another key/soul/signer must not authorize this write"
     );
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// THE DECISIVE TEST — a REAL `User::grant()` frame through the REAL gate
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Everything above hand-builds its frames from `sign_value_at`. That proves the
+// SIGNER is correct — it does NOT prove the WRITER calls it. The red-team
+// shard's finding on `c3bb520` was exactly that gap: "the mechanism is
+// correct, the wiring is absent," and every test in the file stayed green
+// because none of them drove a production write path.
+//
+// This test closes the gap the only way that generalises: install a SPY
+// storage adapter, drive `User::grant()` — the real public API a user calls —
+// capture the `Put` the router actually emits, serialise it with the
+// production `Put::to_string`, and feed those bytes to the production inbound
+// gate `Message::try_from`. If the wiring ever regresses (a call site drops
+// back to `put`/`sign_value`), this goes RED at the layer that matters.
+
+use beam::actor::{Actor, ActorContext};
+use beam::message::Put;
+use beam::types::NodeData;
+use std::sync::{Arc, Mutex};
+
+/// A storage adapter that records every emitted `Put` and acks it, so a
+/// production write path can be driven to completion and then inspected.
+///
+/// It deliberately does NOT store anything: the point under test is the WIRE
+/// bytes, not persistence. Acking keeps `put()` from hanging on its ack
+/// timeout.
+#[derive(Clone)]
+struct SpyStorage {
+    captured: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl Actor for SpyStorage {
+    async fn handle(&mut self, message: Arc<Message>, ctx: &ActorContext) {
+        let Message::Put(put) = &*message else { return };
+
+        // Record the production serialisation — the exact bytes a peer
+        // receives. `Put::to_string` is the same method the network
+        // adapters use.
+        self.captured.lock().unwrap().push(put.to_string());
+
+        // Ack so the writer's `put()` resolves. Mirrors `MemoryStorage`'s
+        // sentinel convention (`_ack` child on the originating addr).
+        // Mirror `MemoryStorage::send_put_ack`: a `Children` map holding the
+        // `_ack` sentinel, wrapped under the `_ack` node id and acked back to
+        // the originating addr. `Put::new_from_kv` builds the outer map (which
+        // is the arena-backed type) so this test needs no internal crate.
+        let mut ack_children = beam::types::Children::default();
+        ack_children.insert(
+            "_ack".to_string(),
+            NodeData {
+                value: Value::Text("true".to_string()),
+                updated_at: 1.0,
+            },
+        );
+        let mut ack = Put::new_from_kv(
+            beam::sentinel::ACK.to_string(),
+            ack_children,
+            ctx.addr.clone(),
+        );
+        ack.in_response_to = Some(put.id.clone());
+        let _ = put.from.send(Message::Put(ack));
+    }
+}
+
+#[tokio::test]
+async fn real_user_grant_frame_passes_the_inbound_gate() {
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let spy = SpyStorage {
+        captured: captured.clone(),
+    };
+
+    let mut node = beam::Node::new_with_config(
+        Default::default(),
+        vec![Box::new(spy) as Box<dyn Actor>],
+        vec![],
+    );
+
+    // Drive the REAL production write path.
+    let alice = sea::User::create("spy_alice", "pw", &mut node)
+        .await
+        .expect("create alice");
+    let bob = sea::User::create("spy_bob", "pw", &mut node)
+        .await
+        .expect("create bob");
+
+    let bob_pair = bob.pair();
+    let bob_epub = bob_pair.epub_key.clone().expect("bob has epub");
+
+    captured.lock().unwrap().clear(); // only care about the grant frame
+
+    alice
+        .grant(&bob_pair.pub_key, &bob_epub, "docs/shared", &mut node)
+        .await
+        .expect("grant must succeed");
+
+    let frames = captured.lock().unwrap().clone();
+    assert!(
+        !frames.is_empty(),
+        "the grant must emit at least one frame; an empty capture means the \
+         spy never saw a Put, so this test measured nothing"
+    );
+
+    // Every frame the grant produced must pass the inbound gate. A single
+    // refusal is the R1/R2 regression the red team found on c3bb520.
+    let mut checked = 0usize;
+    for wire in &frames {
+        match Message::try_from(wire, Addr::noop(), false) {
+            Ok(_) => checked += 1,
+            Err(e) => panic!(
+                "production grant frame was REFUSED by the inbound gate: {e}\n\
+                 frame: {wire}\n\n\
+                 This is the unwired-writer regression: the write path emitted \
+                 a shape the gate refuses (R1 {{m,s}}, or R2 bare ancestor link)."
+            ),
+        }
+    }
+    assert!(checked > 0, "no frame was actually checked");
+
+    // And at least one frame must carry an old-format envelope — proving the
+    // gate accepted it because the writer BOUND the location, not because it
+    // was an unsigned write that passes vacuously.
+    //
+    // ⚠️ A substring search for `"~"` is the WRONG instrument here: the
+    // envelope travels as a JSON *string*, so the wire bytes contain the
+    // escaped form `\"~\"`, not `"~"`. Parsing the frame and looking at the
+    // actual value is both correct and stronger — it cannot be fooled by a
+    // `~` appearing inside a soul name.
+    let mut signed_envelopes = 0usize;
+    for wire in &frames {
+        let parsed: serde_json::Value = serde_json::from_str(wire).expect("frame is JSON");
+        let Some(put) = parsed.get("put").and_then(|p| p.as_object()) else {
+            continue;
+        };
+        for (_soul, node) in put {
+            let Some(node) = node.as_object() else { continue };
+            for (key, value) in node {
+                if key == "_" {
+                    continue;
+                }
+                // A signed child is a STRING whose content parses as an
+                // envelope carrying both `:` (payload) and `~` (signature).
+                let Some(text) = value.as_str() else { continue };
+                let Ok(env) = serde_json::from_str::<serde_json::Value>(text) else {
+                    continue;
+                };
+                if env.get(":").is_some() && env.get("~").is_some() {
+                    signed_envelopes += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        signed_envelopes > 0,
+        "no child in any emitted frame was an old-format {{':','~'}} envelope; \
+         the grant should bind every child to its location, and a vacuous pass \
+         is not evidence of correct wiring.\nframes: {frames:#?}"
+    );
+
+    // The ancestor links must ALSO be signed envelopes, not bare `{#}` objects
+    // — that is R2 specifically, and it is the larger of the two regressions.
+    let mut unsigned_links = Vec::new();
+    for wire in &frames {
+        let parsed: serde_json::Value = serde_json::from_str(wire).expect("frame is JSON");
+        let Some(put) = parsed.get("put").and_then(|p| p.as_object()) else {
+            continue;
+        };
+        for (soul, node) in put {
+            let Some(node) = node.as_object() else { continue };
+            for (key, value) in node {
+                if key == "_" {
+                    continue;
+                }
+                if value.get("#").is_some() {
+                    unsigned_links.push(format!("{soul}.{key} = {value}"));
+                }
+            }
+        }
+    }
+    assert!(
+        unsigned_links.is_empty(),
+        "found BARE ancestor links in the emitted frames; the gate refuses these \
+         (R2) and every Gun peer does too.\n{unsigned_links:#?}"
+    );
+}

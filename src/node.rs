@@ -1037,7 +1037,7 @@ impl Node {
     }
 
     pub async fn put(&mut self, value: Value) -> Result<(), String> {
-        self.put_inner(value, None).await
+        self.put_inner(value, None, None).await
     }
 
     /// Writes a value to this node, **signing every child that lands in a
@@ -1077,13 +1077,39 @@ impl Node {
         value: Value,
         pair: &crate::sea::KeyPair,
     ) -> Result<(), String> {
-        self.put_inner(value, Some(pair)).await
+        self.put_inner(value, Some(pair), None).await
+    }
+
+    /// [`put_signed`](Self::put_signed) for a value whose wire form is a JSON
+    /// OBJECT rather than a leaf.
+    ///
+    /// `Value` is Gun's five-variant leaf type (null/bool/number/string/link),
+    /// so BEAM's local store cannot hold an object. A signed encrypted blob
+    /// (`{ct, iv, s}`) IS an object on the wire, though — that is what a Gun
+    /// peer writes and what `decrypt` reads back. Passing it as `Value::Text`
+    /// of its JSON would sign a STRING and hand a reader a string, which
+    /// fails as `Decryption("missing ct")` with no hint as to why.
+    ///
+    /// `local` is what the local store holds (the same JSON as text, so local
+    /// reads keep working); `wire` is the object that gets signed and emitted.
+    ///
+    /// # Errors
+    ///
+    /// As [`put_signed`](Self::put_signed).
+    pub async fn put_signed_json(
+        &mut self,
+        local: Value,
+        wire: &serde_json::Value,
+        pair: &crate::sea::KeyPair,
+    ) -> Result<(), String> {
+        self.put_inner(local, Some(pair), Some(wire)).await
     }
 
     async fn put_inner(
         &mut self,
         value: Value,
         signer: Option<&crate::sea::KeyPair>,
+        leaf_payload: Option<&serde_json::Value>,
     ) -> Result<(), String> {
         // Gun State(): strictly monotonic, so two local writes inside the
         // same millisecond cannot collide on an equal state and force HAM
@@ -1107,7 +1133,22 @@ impl Node {
 
         match signer {
             Some(pair) => {
-                Self::sign_signed_souls(&mut updated_nodes, pair, updated_at).await?;
+                // The leaf override only applies when the value actually
+                // travels on a PARENT soul (the ordinary depth>=1 case). At
+                // the root (`uid` empty) there is no parent and the record is
+                // skipped by `to_writer` anyway.
+                let uid = self.inner.uid.read().clone();
+                let key = self.inner.path.last().cloned();
+                // The leaf's value travels on its PARENT soul under the last
+                // path segment (see `to_writer`'s `_`-only skip). Mirror that
+                // position exactly, or the signature binds a location the wire
+                // never carries.
+                let parent_soul = uid.rsplit_once('/').map(|(p, _)| p.to_string());
+                let leaf = match (leaf_payload, key.as_deref(), parent_soul.as_deref()) {
+                    (Some(pl), Some(k), Some(ps)) if !ps.is_empty() => Some((ps, k, pl)),
+                    _ => None,
+                };
+                Self::sign_signed_souls(&mut updated_nodes, pair, updated_at, leaf).await?;
             }
             None => {
                 // A plain `put` into a signed soul emits bare values and bare
@@ -1197,6 +1238,7 @@ impl Node {
         updated_nodes: &mut BTreeMap<String, Children>,
         pair: &crate::sea::KeyPair,
         state: f64,
+        leaf: Option<(&str, &str, &serde_json::Value)>,
     ) -> Result<(), String> {
         for (soul, children) in updated_nodes.iter_mut() {
             let SoulSpace::Signed(owner) = soul_space(soul) else {
@@ -1226,7 +1268,19 @@ impl Node {
                     continue;
                 }
 
-                let payload: serde_json::Value = data.value.clone().into();
+                // A leaf whose local representation is JSON text (BEAM has no
+                // object variant in `Value`) still signs the PARSED value, so
+                // the wire carries an object rather than a string containing
+                // one. That distinction is not cosmetic: `decrypt` reads
+                // `ct`/`iv` off an object, and a string-encoded object hands it
+                // a string. `Value` is a five-variant leaf type, so the local
+                // store cannot hold an object — the override is how the two
+                // representations stay honest with each other.
+                let override_payload = leaf.filter(|(ls, lk, _)| *ls == soul.as_str() && *lk == key.as_str());
+                let payload: serde_json::Value = match override_payload {
+                    Some((_, _, p)) => (*p).clone(),
+                    None => data.value.clone().into(),
+                };
                 let signed = crate::sea::sign_value_at(&payload, pair, soul, key, state)
                     .await
                     .map_err(|e| format!("failed to sign {} at {}: {}", key, soul, e))?;
@@ -1668,7 +1722,7 @@ mod tests {
         );
         nodes.insert(root_soul.clone(), children);
 
-        Node::sign_signed_souls(&mut nodes, &pair, state)
+        Node::sign_signed_souls(&mut nodes, &pair, state, None)
             .await
             .expect("signing a soul the pair owns must succeed");
 
@@ -1737,7 +1791,7 @@ mod tests {
         );
         nodes.insert(child_soul.clone(), child_children);
 
-        Node::sign_signed_souls(&mut nodes, &pair, state)
+        Node::sign_signed_souls(&mut nodes, &pair, state, None)
             .await
             .expect("both souls are owned by the pair");
 
@@ -1779,7 +1833,7 @@ mod tests {
         );
         nodes.insert(format!("~{}", theirs.pub_key), children);
 
-        let err = Node::sign_signed_souls(&mut nodes, &mine, 1.0)
+        let err = Node::sign_signed_souls(&mut nodes, &mine, 1.0, None)
             .await
             .expect_err("must refuse to sign another principal's graph");
         assert!(
@@ -1808,7 +1862,7 @@ mod tests {
         );
         nodes.insert("public/soul".to_string(), children);
 
-        Node::sign_signed_souls(&mut nodes, &pair, 5.0)
+        Node::sign_signed_souls(&mut nodes, &pair, 5.0, None)
             .await
             .expect("public souls are not an error");
 
@@ -1840,7 +1894,7 @@ mod tests {
         );
         nodes.insert(root_soul.clone(), children);
 
-        Node::sign_signed_souls(&mut nodes, &pair, 9.0)
+        Node::sign_signed_souls(&mut nodes, &pair, 9.0, None)
             .await
             .unwrap();
 
