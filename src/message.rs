@@ -3315,6 +3315,38 @@ mod tests {
         (r.is_err(), format!("{name}: {:?}", r.as_ref().err()))
     }
 
+    /// An unauthenticated link must NEVER be accepted into a graph.
+    ///
+    /// ⚠️ THIS PIN EXISTS BECAUSE A FIX I WROTE ON 2026-11-28 OPENED THIS HOLE.
+    ///
+    /// To repair the nested-relay regression (`dfb4353` refuses ancestor links,
+    /// so every signed write at depth >= 2 dies at a peer boundary) I added an
+    /// arm accepting a `Value::Link` when its target stayed inside the same
+    /// `~<pub>` graph. That reasoning was WRONG, and this probe proved it in
+    /// one call: a link carries no signature, so "same graph" is a claim the
+    /// ATTACKER makes.
+    ///
+    ///     {"put":{"~victim.pub":{"_":{"#":"~victim.pub",">":{"secrets":1000}},
+    ///                            "secrets":{"#":"~victim.pub/hijacked"}}},"#":"x"}
+    ///
+    /// was ACCEPTED at `allow_public_space=false` with no envelope anywhere in
+    /// the message — an unauthenticated write into a victim's graph, which is
+    /// precisely what `dfb4353` and `db9f6c3` closed. The arm was reverted.
+    ///
+    /// A correct link fix must derive the graph owner from a VERIFIED ENVELOPE
+    /// in the SAME put — authenticate first, then admit structure, which means
+    /// two passes over the node rather than an arm inside the one existing
+    /// loop. See docs/plans/2026-11-28-signed-value-location-binding.md §4.
+    #[test]
+    fn unauthenticated_same_graph_link_is_never_accepted() {
+        let msg = r##"{"put":{"~victim.pub":{"_":{"#":"~victim.pub",">":{"secrets":1000}},"secrets":{"#":"~victim.pub/hijacked"}}},"#":"x"}"##;
+        let r = Message::try_from(msg, Addr::noop(), false);
+        assert!(
+            r.is_err(),
+            "*** AUTH BYPASS: an unauthenticated same-graph link was accepted ***"
+        );
+    }
+
     #[test]
     fn adversarial_value_shapes_never_reach_the_signed_graph() {
         let out = vec![
