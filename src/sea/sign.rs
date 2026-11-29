@@ -74,60 +74,75 @@ use std::convert::TryInto;
 /// - [`SeaError::InvalidKey`] — private key is not 32 bytes or malformed
 /// - [`SeaError::Crypto`] — serialization or signing error
 pub async fn sign(data: &Value, pair: &KeyPair) -> Result<Value, SeaError> {
-    let data = data.clone();
+    let message = serde_json::to_string(data)
+        .map_err(|e| SeaError::Crypto(format!("serialization error: {}", e)))?;
+    let sig_b64 = sign_bytes(message.as_bytes(), pair).await?;
+    Ok(serde_json::json!({
+        "m": message,
+        "s": sig_b64
+    }))
+}
+
+/// Sign ALREADY-SERIALISED bytes, returning gun's standard padded base64
+/// signature over the double hash `SHA256(SHA256(message))`.
+///
+/// This is the shared core of [`sign`] and of any caller that must sign a byte
+/// string it rendered itself. [`crate::sea::sign_value_at`] is the one such
+/// caller today: it builds the located preimage `{#: soul, .: key, :: payload,
+/// `>: state}` by hand so the `>` segment can carry gun's ECMA-262 number form.
+/// serde renders an integral `f64` as `1764331200000.0`; gun renders the same
+/// JS number as `1764331200000`. Different bytes, different digest -- which is
+/// why a real gun peer refused every integral-state write.
+///
+/// Signing bytes directly is deliberate. The alternative -- building a
+/// `serde_json::Value` whose `>` is a `RawValue` -- re-introduces a dependency
+/// on serde's key ordering and on a serde feature flag for no gain, and it
+/// still cannot express a number spelling serde will not produce.
+///
+/// The double-hash and encoding rules are explained in the module header; they
+/// live in exactly one place, [`sign_message_b64`].
+///
+/// # Errors
+///
+/// - [`SeaError::InvalidKey`] -- private key is not 32 bytes or malformed
+/// - [`SeaError::Crypto`] -- invalid private key, or the blocking task failed
+pub async fn sign_bytes(message: &[u8], pair: &KeyPair) -> Result<String, SeaError> {
+    let message = message.to_vec();
     let priv_key = pair.priv_key.clone();
+    tokio::task::spawn_blocking(move || sign_message_b64(&message, &priv_key))
+        .await
+        .map_err(|e| SeaError::Crypto(format!("task join error: {}", e)))?
+}
 
-    tokio::task::spawn_blocking(move || {
-        // Serialize data to JSON string
-        let message = serde_json::to_string(&data)
-            .map_err(|e| SeaError::Crypto(format!("serialization error: {}", e)))?;
+/// Synchronous core: pre-hash, sign with ES256, encode as standard base64.
+///
+/// Split out so [`sign_bytes`] runs entirely inside `spawn_blocking`, and so
+/// the hashing and encoding rules exist in one place rather than being copied
+/// into every caller.
+fn sign_message_b64(message: &[u8], priv_key: &str) -> Result<String, SeaError> {
+    let priv_bytes = BASE64_URL_SAFE_NO_PAD
+        .decode(priv_key)
+        .map_err(|_| SeaError::InvalidKey)?;
 
-        // Decode private key from base64
-        let priv_bytes = BASE64_URL_SAFE_NO_PAD
-            .decode(&priv_key)
-            .map_err(|_| SeaError::InvalidKey)?;
+    if priv_bytes.len() != 32 {
+        return Err(SeaError::InvalidKey);
+    }
 
-        if priv_bytes.len() != 32 {
-            return Err(SeaError::InvalidKey);
-        }
+    let priv_array: [u8; 32] = priv_bytes.try_into().map_err(|_| SeaError::InvalidKey)?;
 
-        let priv_array: [u8; 32] = priv_bytes.try_into().map_err(|_| SeaError::InvalidKey)?;
+    let signing_key = SigningKey::from_bytes(&priv_array.into())
+        .map_err(|e| SeaError::Crypto(format!("invalid private key: {}", e)))?;
 
-        // Create signing key from private key bytes
-        let signing_key = SigningKey::from_bytes(&priv_array.into())
-            .map_err(|e| SeaError::Crypto(format!("invalid private key: {}", e)))?;
+    // Gun.js double-hashes: SHA256(SHA256(message)). `p256`'s Signer is ES256
+    // and hashes internally, so we pre-hash and sign the digest -- a single
+    // `sign(message)` would hash once and no gun peer could verify it.
+    let digest = Sha256::digest(message);
+    let signature: Signature = signing_key.sign(&digest);
 
-        // Gun.js double-hashes: SHA256(SHA256(message)). `p256`'s Signer is
-        // ES256 and hashes internally, so we pre-hash and sign the digest —
-        // a single `sign(message.as_bytes())` would only hash once and no
-        // Gun.js peer could verify it.
-        let digest = Sha256::digest(message.as_bytes());
-        let signature: Signature = signing_key.sign(&digest);
-        let sig_bytes = signature.to_bytes();
-
-        // Encode the signature in STANDARD padded base64 (r||s, 64 bytes).
-        //
-        // `gun/sea/sign.js` emits it with
-        // `shim.Buffer.from(sig, 'binary').toString(opt.encode || 'base64')`
-        // — Node's `'base64'`, i.e. the standard alphabet, `+` `/`, `=`
-        // padding. `gun/sea/verify.js` reads it back the same way
-        // (`shim.Buffer.from(json.s, opt.encode || 'base64')`), so anything
-        // else is undecodable by a Gun.js peer.
-        //
-        // The PUBLIC KEY is a different case and stays base64url-no-pad:
-        // `gun/sea/pair.js` builds `key.pub` as `x + '.' + y` from a **JWK**
-        // export, and JWK coordinates are base64url. Two encodings, two
-        // reasons — do not "unify" them.
-        let sig_b64 = BASE64_STANDARD.encode(&sig_bytes[..]);
-
-        // Return in Gun.js format: {m: message, s: signature}
-        Ok(serde_json::json!({
-            "m": message,
-            "s": sig_b64
-        }))
-    })
-    .await
-    .map_err(|e| SeaError::Crypto(format!("task join error: {}", e)))?
+    // Standard padded base64 (r||s, 64 bytes) -- gun's `'base64'` alphabet.
+    // The PUBLIC KEY is a different case and stays base64url-no-pad; see the
+    // module header. Do not "unify" them.
+    Ok(BASE64_STANDARD.encode(&signature.to_bytes()[..]))
 }
 
 #[cfg(test)]

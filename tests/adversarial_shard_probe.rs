@@ -94,12 +94,17 @@ fn frame(soul: &str, meta_hash: &str, states: Vec<(&str, J)>, children: Vec<(&st
 /// OLD-format child: `{"~": sig, ":": data}` where `sig` covers gun's
 /// `opt.pack` shape `{#soul, .key, :data, >state}` — soul, key AND state bound.
 async fn old_child(p: &sea::KeyPair, soul: &str, key: &str, data: &J, state: f64) -> J {
-    let to_sign = json!({ "#": soul, ".": key, ":": data, ">": state });
-    let signed = sea::sign(&to_sign, p).await.unwrap();
+    // F1: sign the CANONICAL preimage via the shared builder, exactly as the
+    // production writer does. Hand-building `{#,. ,:,>}` through `json!`
+    // renders an integral `f64` as `1000.0`, which is not the byte string gun
+    // hashes -- so this fixture used to manufacture signatures that no peer
+    // would accept, and after F1 the BEAM gate agrees with the peer.
+    let preimage = sea::located_preimage(soul, key, data, state);
+    let sig = sea::sign::sign_bytes(preimage.as_bytes(), p).await.unwrap();
     // The wire form is a JSON *string* whose CONTENT parses as the envelope.
     // verify_sig does `value.as_str()` then `from_str`, so an object here is
     // rejected before any signature is even looked at.
-    J::String(json!({ "~": signed["s"], ":": data }).to_string())
+    J::String(json!({ "~": sig, ":": data }).to_string())
 }
 
 /// NEW-format child: `{"m": "<data text>", "s": sig}` where `sig` covers the
@@ -250,8 +255,20 @@ async fn c3_meta_hash_points_elsewhere() {
 }
 
 // ───────────────────────────────────────────────────────────────────────
-// C4 — non-numeric `>` entries. Signed over whatever the frame claims, so a
-// signature cannot be the thing that rejects them.
+// C4 — non-numeric `>` entries.
+//
+// ⚠️ THIS TEST USED TO PRINT AND ASSERT NOTHING. It signed over whatever the
+// frame claimed and printed ACCEPTED/REJECTED for five shapes; the verdicts
+// were the evidence, so nothing could regress unnoticed (`falsifier_reality_
+// check` section 6: a test that reaches `}` with no `assert!` reports GREEN
+// having measured nothing).
+//
+// The behaviour is now settled and stricter than gun: `>` must be a NUMBER.
+// `verify_sig` fails closed with "non-numeric `>` state in signed space",
+// because there is no canonical numeric form to render for a string, an
+// object, an array, `null` or a bool. These assertions pin that, and the
+// numeric positive control keeps them from being satisfied by a
+// reject-everything guard.
 // ───────────────────────────────────────────────────────────────────────
 #[tokio::test]
 async fn c4_non_numeric_states() {
@@ -259,6 +276,21 @@ async fn c4_non_numeric_states() {
     let soul = format!("~{}", a.pub_key);
     let data = json!({ "hello": "world" });
     println!("\n== C4 non-numeric `>` entries ==");
+
+    // POSITIVE CONTROL: a NUMERIC state signed canonically is accepted. Without
+    // this row every REJECTED below would also pass under a blanket refusal.
+    let good_preimage = sea::located_preimage(&soul, "k", &data, 1000.0);
+    let good_sig = sea::sign::sign_bytes(good_preimage.as_bytes(), &a)
+        .await
+        .unwrap();
+    let good = J::String(json!({ "~": good_sig, ":": data }).to_string());
+    let raw = frame(&soul, &soul, vec![("k", json!(1000))], vec![("k", good)]);
+    assert!(
+        show("c4 numeric control", &raw, false).starts_with("ACCEPTED"),
+        "a canonically signed numeric state must be accepted; if this is \
+         REJECTED, the four assertions below measure a blanket refusal"
+    );
+
     for (label, st) in [
         ("string", json!("1000")),
         ("object", json!({ "n": 1 })),
@@ -266,12 +298,21 @@ async fn c4_non_numeric_states() {
         ("null", json!(null)),
         ("bool", json!(true)),
     ] {
-        let to_sign = json!({ "#": soul, ".": "k", ":": data, ">": st });
-        let signed = sea::sign(&to_sign, &a).await.unwrap();
-        let child = J::String(json!({ "~": signed["s"], ":": data }).to_string());
+        // Sign over the NUMERIC state, then deliver the non-numeric one. This
+        // isolates the type check: the signature would verify if `>` were
+        // rendered at all, so a REJECTED here is the fail-closed type guard and
+        // not a signature mismatch.
+        let preimage = sea::located_preimage(&soul, "k", &data, 1000.0);
+        let sig = sea::sign::sign_bytes(preimage.as_bytes(), &a).await.unwrap();
+        let child = J::String(json!({ "~": sig, ":": data }).to_string());
         let raw = frame(&soul, &soul, vec![("k", st.clone())], vec![("k", child)]);
         let v = show(&format!("c4 >={label}"), &raw, false);
-        println!("      state_json={} -> {}", st, v);
+        println!("      state_json={st} -> {v}");
+        assert!(
+            v.starts_with("REJECTED"),
+            "a non-numeric `>` ({label}) must fail closed; accepting it would \
+             mean the preimage hashed a shape no peer can reproduce"
+        );
     }
 }
 

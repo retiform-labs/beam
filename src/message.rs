@@ -1248,12 +1248,34 @@ impl Message {
                 .get(":")
                 .ok_or("no signed data (:) in signature json")?;
 
-            let signed_obj = json!({
-                "#": node_id,
-                ".": child_key,
-                ":": signed_data,
-                ">": timestamp
-            });
+            // ⚠️ F1: `>` MUST be rendered by the SAME rule the writer used.
+            //
+            // `timestamp` is a `&serde_json::Value` carrying the frame's own
+            // spelling, and hashing it verbatim reproduced whatever arrived.
+            // That was faithful and still wrong in one direction: BEAM's writer
+            // signed `1764331200000.0` (serde's f64 render) while gun -- and
+            // every gun peer -- signs `1764331200000` (JS's). A real gun peer
+            // therefore refused every integral-state BEAM write, and BEAM's own
+            // gate agreed with BEAM's writer, so the disagreement was invisible
+            // from inside.
+            //
+            // Both sides now go through `sea::located_preimage`, which renders
+            // `>` in gun's ECMA-262 form. That means a frame spelled either
+            // `1764331200000.0` or `1764331200000` verifies against the same
+            // signature -- they are the same f64 -- while a DIFFERENT number
+            // still fails, because the digest still covers the value.
+            //
+            // NOTE this is NOT the `unwrap_or(0.0)` hazard documented further
+            // up for `put_state`/cert expiry: there, a missing timestamp
+            // silently meant "expiry never fires". Here a frame without `>` in
+            // `_` already returned `Err("missing \`_\`/\`>\` node metadata in
+            // non-public space")` above, so reaching this line with a
+            // non-numeric `>` means the frame is malformed. Fail closed and
+            // name it; never substitute 0.0.
+            let state = timestamp
+                .as_f64()
+                .ok_or("non-numeric `>` state in signed space")?;
+            let preimage = crate::sea::located_preimage(node_id, child_key, signed_data, state);
 
             let signature = signature_obj
                 .get("~")
@@ -1304,11 +1326,11 @@ impl Message {
             // We replicate this by pre-hashing, then passing the hash to p256's
             // verify() which hashes it internally — producing SHA256(SHA256(message)).
             use sha2::{Digest, Sha256};
-            let hash = Sha256::digest(signed_obj.to_string().as_bytes());
+            let hash = Sha256::digest(preimage.as_bytes());
             match verifying_key.verify(&hash, &signature) {
                 Ok(_) => continue,
                 Err(_) => {
-                    error!("could not verify signature of {}", signed_obj);
+                    error!("could not verify signature of {}", preimage);
                     return Err("could not verify signature");
                 }
             }
@@ -1331,7 +1353,7 @@ impl Message {
     /// 22.22.2 for 18 boundary values including `1e21`, `5e-324`, `-0`,
     /// `1e-7`, `1e-6`, `1e20`, and `f64::MAX`; see
     /// `js_number_string_matches_ecmascript`.
-    fn js_number_string(x: f64) -> String {
+    pub(crate) fn js_number_string(x: f64) -> String {
         if x.is_nan() {
             return "NaN".to_string();
         }
@@ -2317,20 +2339,20 @@ mod tests {
         cert: Option<serde_json::Value>,
         putter: Option<&str>,
     ) -> String {
-        // The signed object is exactly {#,.,:,>} — `+` and `*` are NOT in it.
-        let signed_obj = json!({
-            "#": soul,
-            ".": child_key,
-            ":": payload,
-            ">": state,
-        });
-        let signed = crate::sea::sign::sign(&signed_obj, signer)
+        // F1: sign the SHARED canonical preimage, not a serde object. A real
+        // gun peer hashes `>` as a JS number, so an integral state renders
+        // `1000`, never `1000.0`. Hand-building the object here gave every
+        // caller of this helper a signature no gun peer -- and, after F1, no
+        // BEAM gate -- would accept. This is a `#[cfg(test)]` FIXTURE, not
+        // cert verification logic: fix the fixture, leave the gate alone.
+        let preimage = crate::sea::located_preimage(soul, child_key, &payload, state);
+        let sig = crate::sea::sign::sign_bytes(preimage.as_bytes(), signer)
             .await
             .unwrap();
 
         let mut envelope = serde_json::Map::new();
-        envelope.insert(":".into(), signed_obj[":"].clone());
-        envelope.insert("~".into(), signed["s"].clone());
+        envelope.insert(":".into(), payload.clone());
+        envelope.insert("~".into(), json!(sig));
         if let Some(c) = cert {
             envelope.insert("+".into(), c);
         }
@@ -2728,13 +2750,19 @@ mod tests {
         let soul = format!("~{}/shared", owner.pub_key);
 
         // Hand-build an envelope whose `*` is a number.
-        let signed_obj = json!({
-            "#": soul.clone(), ".": "thing", ":": json!("hello"), ">": 1000.0,
-        });
-        let signed = crate::sea::sign::sign(&signed_obj, &owner).await.unwrap();
+        // ⚠️ F1: sign the CANONICAL preimage, not a serde-rendered object.
+        // A location signature must cover `>` in gun's ECMA-262 spelling or no
+        // gun peer (and, post-F1, no BEAM gate) will accept it. This fixture
+        // used to hand-build the object through `json!`, which renders an
+        // integral `f64` as `1000.0`.
+        let preimage =
+            crate::sea::located_preimage(&soul, "thing", &json!("hello"), 1000.0);
+        let sig = crate::sea::sign::sign_bytes(preimage.as_bytes(), &owner)
+            .await
+            .unwrap();
         let envelope = json!({
-            ":": signed_obj[":"].clone(),
-            "~": signed["s"].clone(),
+            ":": json!("hello"),
+            "~": sig,
             "*": 42,
         });
         let value_string = serde_json::to_string(&envelope).unwrap();
@@ -3456,6 +3484,189 @@ mod tests {
             Message::try_from(msg, Addr::noop(), false).is_err(),
             "a string that parses to an object with no envelope fields must \
              not be accepted into signed space"
+        );
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // F1 REGRESSION — the wire spelling of `>` is not the signed spelling
+    // ════════════════════════════════════════════════════════════════════
+    //
+    // The wire format was deliberately NOT changed: `to_writer` still emits
+    // serde's f64 render, so peers already holding `1764331200000.0` frames
+    // keep working and nothing about the bytes on the wire moved. What moved
+    // is the preimage, which now renders `>` in gun's ECMA-262 form.
+    //
+    // The consequence to pin: a frame whose `_`/`>` spells the state
+    // `1764331200000.0` and a frame that spells it `1764331200000` are the
+    // SAME NUMBER, so both must verify against ONE signature made over the
+    // canonical form. Before this fix they verified against different
+    // preimages -- i.e. the same logical value had two valid signatures, and
+    // BEAM's writer produced the one gun would not accept.
+
+    /// Build a gate frame carrying an ARBITRARY wire spelling of `>`.
+    ///
+    /// `spelling` is injected verbatim into `_`/`>`, which is exactly where
+    /// serde's f64 render and JS's differ. The signature is made over the
+    /// CANONICAL preimage, as the production writer does.
+    async fn f1_frame_with_wire_spelling(
+        pair: &crate::sea::KeyPair,
+        soul: &str,
+        child_key: &str,
+        payload: serde_json::Value,
+        state: f64,
+        spelling: &str,
+    ) -> String {
+        let preimage = crate::sea::located_preimage(soul, child_key, &payload, state);
+        let sig = crate::sea::sign::sign_bytes(preimage.as_bytes(), pair)
+            .await
+            .expect("sign the canonical preimage");
+        // The wire value is a JSON *STRING* whose content parses as the
+        // envelope: `verify_sig` does `value.as_str()` then `from_str`. Emitting
+        // the object bare fails at "as_str", before any signature is looked at.
+        let envelope =
+            serde_json::to_string(&serde_json::json!({ ":": payload, "~": sig }).to_string())
+                .expect("quote the envelope");
+        // Built by concatenation, not `format!`: the frame is JSON, so `format!`
+        // would require doubling every brace and the result is unreadable.
+        [
+            "{\"put\": {\"",
+            soul,
+            "\": {\"_\": {\"#\": \"",
+            soul,
+            "\", \">\": {\"",
+            child_key,
+            "\": ",
+            spelling,
+            "}}, \"",
+            child_key,
+            "\": ",
+            &envelope,
+            "}}, \"#\": \"f1-regression\"}",
+        ]
+        .concat()
+    }
+
+    /// BOTH wire spellings of the same integral state must verify.
+    ///
+    /// This is the regression the fix must establish: the signature covers the
+    /// VALUE, not the incidental byte form a particular serializer chose.
+    #[tokio::test]
+    async fn integral_state_verifies_under_both_wire_spellings() {
+        let pair = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}", pair.pub_key);
+        let state = 1_764_331_200_000.0_f64;
+
+        for spelling in ["1764331200000.0", "1764331200000"] {
+            let msg =
+                f1_frame_with_wire_spelling(&pair, &soul, "k", json!("HELLO"), state, spelling)
+                    .await;
+            let res = Message::try_from(&msg, Addr::noop(), false);
+            assert!(
+                res.is_ok(),
+                "wire `>` spelled `{spelling}` must verify: it is the same f64 as the \
+                 canonical form. If only one spelling passes, the verifier is still \
+                 hashing the arrived bytes instead of the canonical value.\
+                 \n frame: {msg}\n err: {:?}",
+                res.err()
+            );
+        }
+    }
+
+    /// A fractional state must verify under its own spelling (control).
+    ///
+    /// Without this, the test above could be satisfied by a verifier that
+    /// accepts ANYTHING -- the classic "reject-everything patch wearing an
+    /// authentication fix's name" in reverse.
+    #[tokio::test]
+    async fn fractional_state_still_verifies() {
+        let pair = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}", pair.pub_key);
+        let msg = f1_frame_with_wire_spelling(
+            &pair,
+            &soul,
+            "k",
+            json!("HELLO"),
+            1_764_331_200_000.001,
+            "1764331200000.001",
+        )
+        .await;
+        let res = Message::try_from(&msg, Addr::noop(), false);
+        assert!(
+            res.is_ok(),
+            "fractional states agreed before the fix and must keep agreeing\n err: {:?}\n frame: {}",
+            res.err(), msg
+        );
+    }
+
+    /// ⚠️ THE GUARD THAT CANONICALISING DID NOT OPEN A REPLAY WINDOW.
+    ///
+    /// A frame whose wire `>` is a DIFFERENT number from the signed one must
+    /// still be REFUSED. Canonicalising the render collapses `.0` vs no-`.0`
+    /// because they are one value; it must NOT collapse `…000` into `…001`.
+    /// If this test ever passes, the fix has made state malleable and a
+    /// captured signature can be replayed at a later timestamp.
+    #[tokio::test]
+    async fn a_different_state_is_still_refused() {
+        let pair = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}", pair.pub_key);
+        // Signed over `…200000`, delivered claiming `…200001`.
+        let msg = f1_frame_with_wire_spelling(
+            &pair,
+            &soul,
+            "k",
+            json!("HELLO"),
+            1_764_331_200_000.0,
+            "1764331200001",
+        )
+        .await;
+        let err = Message::try_from(&msg, Addr::noop(), false)
+            .expect_err("a wire `>` that differs from the signed state must be REFUSED");
+        // ⚠️ A bare `is_err()` is not evidence of the property: a frame that
+        // merely fails to PARSE would satisfy it. Assert the refusal came from
+        // SIGNATURE VERIFICATION, which is the only path that distinguishes
+        // `…200000` from `…200001`.
+        assert!(
+            err.to_lowercase().contains("verif"),
+            "the refusal must come from signature verification, not from a parse \
+             or envelope-shape failure; got: {err}"
+        );
+    }
+
+    /// A non-numeric `>` must fail closed, never be hashed verbatim.
+    ///
+    /// Before F1 the verifier hashed whatever arrived, so `">":"abc"` was
+    /// faithfully reproduced and (with a matching signature) accepted. That is
+    /// now an explicit error: there is no canonical numeric form to render.
+    /// Reported as a behaviour change in the lap record.
+    #[tokio::test]
+    async fn non_numeric_state_fails_closed() {
+        let pair = crate::sea::generate_pair().await.unwrap();
+        let soul = format!("~{}", pair.pub_key);
+        let payload = json!("HELLO");
+        // Sign over a numeric state, then deliver a STRING in its place.
+        let preimage =
+            crate::sea::located_preimage(&soul, "k", &payload, 1_764_331_200_000.0);
+        let sig = crate::sea::sign::sign_bytes(preimage.as_bytes(), &pair)
+            .await
+            .unwrap();
+        let envelope =
+            serde_json::to_string(&serde_json::json!({ ":": payload, "~": sig }).to_string())
+                .expect("quote the envelope");
+        let msg = [
+            "{\"put\": {\"",
+            soul.as_str(),
+            "\": {\"_\": {\"#\": \"",
+            soul.as_str(),
+            "\", \">\": {\"k\": \"1764331200000\"}}, \"k\": ",
+            envelope.as_str(),
+            "}}, \"#\": \"f1-nonnum\"}",
+        ]
+        .concat();
+        let err = Message::try_from(&msg, Addr::noop(), false)
+            .expect_err("a string `>` must be refused");
+        assert!(
+            err.contains("non-numeric"),
+            "the refusal must NAME the cause; got: {err}"
         );
     }
 

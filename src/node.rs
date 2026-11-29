@@ -1746,13 +1746,13 @@ mod tests {
         // the same serialization the gate uses (`signed_obj.to_string()`, see
         // `verify_sig`). `verify_sync_raw` takes the literal `m` TEXT precisely
         // because parsing destroys the signed bytes.
-        let located_text = serde_json::to_string(&serde_json::json!({
-            "#": root_soul,
-            ".": "k",
-            ":": env[":"],
-            ">": state,
-        }))
-        .unwrap();
+        // F1: build the preimage with the SHARED canonical builder. Assembling
+        // it through `json!` renders an integral `f64` as `1700000000123.0`,
+        // which is NOT the byte string either gun or (post-F1) BEAM's gate
+        // hashes -- so this assertion would fail against a correct signature,
+        // i.e. the test would accuse the code.
+        let located_text =
+            crate::sea::located_preimage(&root_soul, "k", &env[":"], state);
         let sig = env["~"].as_str().expect("~ must be a string");
         crate::sea::verify_sync_raw(&located_text, sig, &pair.pub_key)
             .expect("envelope must verify against the exact emitted location and state");

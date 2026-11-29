@@ -422,6 +422,58 @@ pub async fn sign_value(data: &JsonValue, pair: &KeyPair) -> Result<BeamValue, S
     Ok(BeamValue::Text(text))
 }
 
+/// The exact bytes gun hashes for a located value: `{#: soul, .: key, :: payload, >: state}`.
+///
+/// # Why this exists as one function
+///
+/// The writer ([`sign_value_at`]) and the inbound gate (`Message::verify_sig`)
+/// must hash **identical bytes**. They used to build the object independently
+/// through `serde_json::json!`, which was correct only as long as serde's map
+/// ordering coincided with gun's deep-sort order -- true today (`#` 0x23 < `.`
+/// 0x2E < `:` 0x3A < `>` 0x3E, and serde_json without `preserve_order` is a
+/// `BTreeMap`), but a coincidence rather than a contract. Routing both sides
+/// through one explicit byte builder removes the coincidence and makes
+/// divergence structurally impossible.
+///
+/// # The `>` segment is the defect this closes (F1)
+///
+/// `state` is an `f64`, and the two ecosystems spell integral values
+/// differently:
+///
+/// - serde_json renders `1764331200000.0_f64` as `1764331200000.0`
+/// - JavaScript renders the same number as `1764331200000`
+///
+/// Different bytes means a different SHA-256, so a real gun peer refused every
+/// BEAM write whose state was integral -- which is *every first write in each
+/// millisecond*, because [`crate::utils::next_state`] returns the raw
+/// millisecond on its first call and subdivides only on collisions. Fractional
+/// states happened to agree, which is why the defect survived: the arithmetic
+/// majority of a busy millisecond verified.
+///
+/// The `>` segment therefore renders through
+/// [`crate::message::Message::js_number_string`], BEAM's ECMA-262 §7.1.12.1
+/// number formatter, which is also what `content_hash_input` uses for
+/// `Value::Number`. There is exactly one number-spelling rule in the crate.
+///
+/// # The emitted wire format is unchanged
+///
+/// Only the SIGNED BYTES change. The envelope stays `{\":\": payload, \"~\":
+/// signature}` and the frame keeps whatever `>` spelling the put carries, so
+/// peers already emitting `1764331200000.0` still read our frames and the
+/// stored wire bytes are byte-for-byte what they were.
+pub fn located_preimage(soul: &str, child_key: &str, payload: &JsonValue, state: f64) -> String {
+    // `to_string` on a &str yields a JSON string with correct escaping, so a
+    // soul or key containing a quote or backslash cannot break the preimage
+    // apart. `expect` is unreachable: serialising a `Value` into a `String`
+    // cannot fail (only a writer can), and the formatting can never produce an
+    // error. A panic here would mean the allocator failed.
+    let soul_json = serde_json::to_string(soul).expect("serialize soul");
+    let key_json = serde_json::to_string(child_key).expect("serialize child key");
+    let payload_json = serde_json::to_string(payload).expect("serialize payload");
+    let state_json = crate::message::Message::js_number_string(state);
+    format!("{{\"#\":{soul_json},\".\":{key_json},\":\":{payload_json},\">\":{state_json}}}")
+}
+
 /// Sign a value **at its location** and wrap as a `BeamValue::Text` envelope.
 ///
 /// This is the ONLY signing entry point a signed-soul write should use.
@@ -463,26 +515,19 @@ pub async fn sign_value_at(
     child_key: &str,
     state: f64,
 ) -> Result<BeamValue, SeaError> {
-    // Field order is load-bearing only in that `sign` and the verifier must
-    // agree. Both build through `serde_json::json!`, which lands on the same
-    // map type, so "#", ".", ":", ">" serialize identically on both sides.
-    let located = serde_json::json!({
-        "#": soul,
-        ".": child_key,
-        ":": payload,
-        ">": state,
-    });
-    let signed = sign(&located, pair).await?;
+    // ONE byte builder, shared with the verifier (`Message::verify_sig`). See
+    // `located_preimage` for why the `>` segment cannot go through serde: it
+    // renders an integral `f64` as `...000.0` where gun renders `...000`, and
+    // the digest is over bytes.
+    let preimage = located_preimage(soul, child_key, payload, state);
+    // Sign the BYTES, not a `Value` -- there is no `Value` whose `>` serde will
+    // render in gun's form. `sign_bytes` shares its hashing and encoding core
+    // with `sign`, so the double-hash rule still lives in exactly one place.
+    let sig = sign::sign_bytes(preimage.as_bytes(), pair).await?;
 
     let mut envelope = serde_json::Map::new();
     envelope.insert(":".to_string(), payload.clone());
-    envelope.insert(
-        "~".to_string(),
-        signed
-            .get("s")
-            .cloned()
-            .ok_or_else(|| SeaError::Crypto("sign returned no signature".into()))?,
-    );
+    envelope.insert("~".to_string(), JsonValue::String(sig));
 
     let text = serde_json::to_string(&JsonValue::Object(envelope))
         .map_err(|e| SeaError::Crypto(format!("serialize located envelope: {}", e)))?;
@@ -506,6 +551,145 @@ mod tests {
         assert!(pair.epriv_key.is_some());
         let parts: Vec<&str> = pair.pub_key.split('.').collect();
         assert_eq!(parts.len(), 2);
+    }
+
+    // ───────────────────────────────────────────────────────────────────
+    // F1 — the `>` state must render in GUN's number form, not serde's.
+    // ───────────────────────────────────────────────────────────────────
+    //
+    // Measured defect: `sign_value_at` built the preimage through
+    // `serde_json::json!`, which renders an integral `f64` as
+    // `1764331200000.0`. Gun's `SEA.opt.pack` rebuilds `>` as a JS number and
+    // stringifies it as `1764331200000`. Different bytes, different SHA-256,
+    // so a real gun peer refused EVERY write whose state was integral —
+    // which, because `utils::next_state()` returns the raw millisecond on its
+    // first call and only subdivides on collisions, is every first write in
+    // each millisecond.
+    //
+    // These two assertions pin the exact byte literals. They are the unit
+    // half; the executed-Gun proof lives in `sea_cross_impl_parity`.
+
+    /// An INTEGRAL state must render without a trailing `.0`.
+    ///
+    /// The literal below is the byte string that was verified ACCEPTED by a
+    /// real gun v0.2020.1241 peer (`SEA.opt.pack` + `SEA.verify`). If this
+    /// ever starts reading `...000.0`, F1 has regressed and interop is gone.
+    #[test]
+    fn located_preimage_renders_integral_state_without_trailing_zero() {
+        let got = located_preimage("~abc.def", "k", &json!("HELLO"), 1_764_331_200_000.0);
+        assert_eq!(
+            got,
+            r##"{"#":"~abc.def",".":"k",":":"HELLO",">":1764331200000}"##,
+            "integral `>` must render as gun's `String(1764331200000)`, with NO `.0`"
+        );
+        assert!(
+            !got.contains(".0}"),
+            "a trailing `.0` on `>` is the F1 defect: no gun peer verifies it"
+        );
+    }
+
+    /// A FRACTIONAL state must render unchanged — this is the accidental-
+    /// agreement case that let the defect survive.
+    #[test]
+    fn located_preimage_renders_fractional_state_verbatim() {
+        assert_eq!(
+            located_preimage("~abc.def", "k", &json!("HELLO"), 1_764_331_200_000.001),
+            r##"{"#":"~abc.def",".":"k",":":"HELLO",">":1764331200000.001}"##
+        );
+        assert_eq!(
+            located_preimage("~abc.def", "k", &json!("HELLO"), 1_764_331_200_000.5),
+            r##"{"#":"~abc.def",".":"k",":":"HELLO",">":1764331200000.5}"##
+        );
+    }
+
+    /// The preimage must be byte-identical to what serde produces when the
+    /// number is parsed from gun's spelling. This is the cross-check that the
+    /// formatter and the field ORDER both match: a `BTreeMap` sorts these four
+    /// keys to `#`, `.`, `:`, `>` (0x23 < 0x2E < 0x3A < 0x3E), which is also
+    /// gun's yson deep-sort order.
+    #[test]
+    fn located_preimage_matches_serde_for_the_javascript_spelling() {
+        let state = 1_764_331_200_000.0_f64;
+        let expected = serde_json::to_string(&serde_json::from_str::<JsonValue>(&format!(
+            r##"{{"#":"~abc.def",".":"k",":":"HELLO",">":{}}}"##,
+            crate::message::Message::js_number_string(state)
+        ))
+        .expect("parse the JS-spelled preimage"))
+        .expect("re-serialize");
+        assert_eq!(
+            located_preimage("~abc.def", "k", &json!("HELLO"), state),
+            expected,
+            "the explicit byte builder must agree with serde over JS's number spelling;              if they diverge, one side is rendering `>` differently from the other"
+        );
+    }
+
+    /// A payload containing quotes and backslashes must not break the preimage
+    /// apart. The builder escapes via `serde_json::to_string`, not `format!`.
+    #[test]
+    fn located_preimage_escapes_payload_and_soul() {
+        let p = json!({ "a": "he said \"hi\"", "b": "back\\slash" });
+        let got = located_preimage("~x\"y", "k\\z", &p, 1000.0);
+        // The whole thing must still parse as one JSON object with four keys.
+        let v: JsonValue = serde_json::from_str(&got).expect("preimage must be valid JSON");
+        let obj = v.as_object().expect("preimage must be an object");
+        assert_eq!(obj.len(), 4, "exactly four keys; got {got}");
+        assert_eq!(obj[">"], json!(1000), "`>` is a NUMBER, never a string");
+        assert_eq!(obj["#"], json!("~x\"y"));
+        assert_eq!(obj["."], json!("k\\z"));
+        assert_eq!(obj[":"], p);
+    }
+
+    /// `>` must be a bare JSON number in the preimage — never a quoted string.
+    /// Gun hashes `">":1764331200000`, and a quoted `">":"1764331200000"`
+    /// would be a different document that no peer produces.
+    #[test]
+    fn located_preimage_state_is_unquoted() {
+        let got = located_preimage("~s", "k", &json!(1), 1_764_331_200_000.0);
+        assert!(
+            got.contains(r##"">":1764331200000"##),
+            "the `>` segment must be an unquoted number; got {got}"
+        );
+        assert!(
+            !got.contains(r##"">":"1764331200000""##),
+            "`>` must NOT be a JSON string; got {got}"
+        );
+    }
+
+    /// End-to-end in-process: `sign_value_at` at an integral state produces an
+    /// envelope whose signature verifies over the CANONICAL preimage.
+    #[tokio::test]
+    async fn sign_value_at_signs_the_canonical_preimage() {
+        let pair = generate_pair().await.unwrap();
+        let soul = format!("~{}", pair.pub_key);
+        let payload = json!({ "hello": "world" });
+        let state = 1_764_331_200_000.0_f64;
+
+        let env = sign_value_at(&payload, &pair, &soul, "k", state)
+            .await
+            .expect("sign_value_at");
+        let BeamValue::Text(text) = env else {
+            panic!("sign_value_at must produce Value::Text")
+        };
+        let parsed: JsonValue = serde_json::from_str(&text).unwrap();
+        let sig = parsed["~"].as_str().expect("~ is a string");
+
+        let preimage = located_preimage(&soul, "k", &payload, state);
+        verify_sync_raw(&preimage, sig, &pair.pub_key).expect(
+            "signature must verify over the canonical preimage; if this fails the writer              and the verifier disagree about how `>` renders",
+        );
+
+        // And the LEGACY serde rendering must NOT verify: that difference is
+        // the entire defect, and asserting it here means a future "fix" that
+        // silently reverts to serde's f64 render goes red instead of quietly
+        // reintroducing an interop break.
+        let legacy = serde_json::json!({
+            "#": soul, ".": "k", ":": payload, ">": state
+        })
+        .to_string();
+        assert!(
+            verify_sync_raw(&legacy, sig, &pair.pub_key).is_err(),
+            "the legacy `...000.0` rendering must NOT verify — if it does, the writer              is still signing serde's spelling and gun will refuse every integral write"
+        );
     }
 
     #[tokio::test]

@@ -255,6 +255,76 @@ try {
       }
       break;
     }
+    case 'sign_located': {
+      // CONTROL for `verify_located`: let GUN sign the located object itself.
+      //
+      // Gun's `SEA.sign({#,. ,:,>})` with `{raw:1}` signs the deep-sorted
+      // stringification of that object -- exactly the bytes its verifier will
+      // rebuild via `SEA.opt.pack`. If this signature does not verify through
+      // `verify_located`, the harness is broken and no BEAM row means anything.
+      const pair = { pub: req.pub, priv: req.priv };
+      const located = {
+        '#': req.soul,
+        '.': req.key,
+        ':': req.payload,
+        '>': req.state,
+      };
+      const env = await SEA.sign(located, pair, null, { raw: 1 });
+      out = { pub: req.pub, s: env.s };
+      break;
+    }
+    case 'verify_located': {
+      // THE INTEROP PROBE. Assemble the frame a peer would receive, let Gun's
+      // `SEA.opt.pack` rebuild the signed object from it, and run `SEA.verify`.
+      //
+      // `pack(d, cb, k, n)` is FOUR arguments -- the fifth is the SOUL default,
+      // and passing the state there silently produces a `m` whose `#` is the
+      // state. That was the bug in the first version of this probe and it
+      // produced an all-refused table with no passing control.
+      //
+      // Gun rebuilds `>` with `d['>'] || Gun.state.is(n,k)` -- a JS NUMBER --
+      // and stringifies it. An integral value therefore renders WITHOUT `.0`,
+      // which is the whole of F1.
+      const frameNode = {
+        '#': req.soul,
+        '.': req.key,
+        '>': req.state,
+        ':': req.envelope_text,
+      };
+      const packed = await new Promise((res) => {
+        SEA.opt.pack(frameNode, (p) => res(p), req.key, req.state);
+      });
+      if (!packed || !packed.s) {
+        out = { accepted: false, reason: 'pack produced no envelope' };
+        break;
+      }
+      let got;
+      let threw = null;
+      try {
+        got = await SEA.verify(packed, req.pub);
+      } catch (e) {
+        threw = String(e && e.message ? e.message : e);
+      }
+      // ⚠️ `SEA.verify` returns the object it verified -- `{#,. ,:,>}` with the
+      // payload at `:` -- NOT the bare payload. Comparing the whole object to
+      // the payload reported the CONTROL as refused, which is exactly how a
+      // broken harness gets read as a finding. The payload is at `[:]`.
+      const payload = payloadValue(req.payload);
+      const gotPayload = got && typeof got === 'object' ? got[':'] : got;
+      const ok = threw === null
+        && got !== undefined
+        && JSON.stringify(gotPayload) === JSON.stringify(payload);
+      out = {
+        accepted: ok,
+        threw,
+        got_hint: threw !== null
+          ? undefined
+          : got === undefined
+            ? '<undefined>'
+            : JSON.stringify(got).slice(0, 160),
+      };
+      break;
+    }
     default:
       throw new Error('unknown op: ' + req.op);
   }
