@@ -29,8 +29,8 @@
 //! Gun v0.2020.1241's own writer, for `gun.user().get('a').get('b').put('V')`,
 //! emits the ancestor value as a SIGNED envelope whose payload is the link
 //! object — never a bare link. Its verifier accepts exactly that and refuses a
-//! bare link with "Unverified data." Full measurement:
-//! `drawer_wing_beam_acl-parity-recon_dc252b4b8c4835f5b341c6b6`.
+//! bare link with "Unverified data." Full measurement: see
+//! docs/gun-parity-divergences.md §8.17.
 
 use beam::actor::Addr;
 use beam::message::Message;

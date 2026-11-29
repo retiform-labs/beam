@@ -34,7 +34,7 @@ This file is the register. If you are about to make BEAM match Gun somewhere lis
 
 ## §2 The calibration law
 
-Freeman, verbatim:
+The calibration rule, stated by the project owner:
 
 > *"if it works for gunjs it must work for beam... the same tests that work for gun must work for beam, verbatim"*
 > *"remember we don't want to alter the test criteria if it worked for gun."*
@@ -226,7 +226,7 @@ There is no regex engine here. The only modes are exact, prefix, and lexical ran
 
 **🔴 THIS CONTRADICTED A RECORDED RULING — and the tree has since resolved it in favour of the measurement.**
 - **Position A — the brief for this document, and the measurement above:** `String.match("", {'<':'c'})` is **TRUE**.
-- **Position B — the T2 blueprint and ruling R1** (`drawer_wing_beam_acl-parity-recon_a1942a7d6abef4725a3a7f8d` §5; `…_0ffbb5f8ae458dc3d53ade51`, R1): the source trace concluded **FALSE**, gun's `test/common.js:141/144` was cited as corroboration, and R1 ruled that *"a lone-`<` write policy is allow-nothing... faithful AND fail-closed, so no extra machinery is needed."*
+- **Position B — the T2 blueprint and ruling R1** (internal recon record, §5 and a second note, R1): the source trace concluded **FALSE**, gun's `test/common.js:141/144` was cited as corroboration, and R1 ruled that *"a lone-`<` write policy is allow-nothing... faithful AND fail-closed, so no extra machinery is needed."*
 
 **The trace's error is identifiable:** it holds that at `:25`, `u !== '<'` is false. It is false only when `o['<']` is **absent**; here `o['<'] === 'c'`, so `undefined !== 'c'` is **true** and the branch fires.
 
@@ -1076,7 +1076,7 @@ them. It remains live only on the orphaned `sign_value` path (below).
 `sign_value` (`src/sea/mod.rs:460`) is now an **orphan** — zero production callers, and its
 `{m,s}` output is refused in signed space. Making it sign the location is a **BEAM↔BEAM
 wire-format change** carrying its own compat question, and it is **not on this release path**.
-Full measured record: `drawer_wing_beam_acl-parity-recon_9ff0b5e7e22cf49a4b4897a7`.
+Full measured record: the calibrated probe matrix described in §8.17.
 
 **Pinned as REGRESSION GUARDS (all now RUN and PASS, none `#[ignore]`d):**
 `c1b_new_format_state_and_key_transplant` · `c10_owner_signed_cert_blob_replanted_as_child_value` ·

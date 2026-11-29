@@ -1186,7 +1186,8 @@ impl Message {
             // `TextEncoder().encode(S.parse(m))` and an object coerces to
             // `"[object Object]"`. So BEAM refusing these loses no Gun interop
             // it actually had; it closes a hole the reference shares.
-            // Full measured record: `drawer_wing_beam_acl-parity-recon_9ff0b5e7e22cf49a4b4897a7`.
+            // Full measured record: the calibrated probe matrix in
+            // docs/gun-parity-divergences.md §8.17.
             //
             // ⚠️ THE REAL FIX IS UPSTREAM: `sign_value` must sign the LOCATION
             // too (old-format shape, as `cert_put` already does). That is a
@@ -1503,7 +1504,7 @@ impl Message {
     /// returns `None` so the caller falls through to the base64 comparison
     /// instead of silently decoding a truncated digest.
     fn decode_hex(s: &str) -> Option<Vec<u8>> {
-        if s.is_empty() || s.len() % 2 != 0 {
+        if s.is_empty() || !s.len().is_multiple_of(2) {
             return None;
         }
         let bytes = s.as_bytes();
