@@ -412,7 +412,7 @@ test-panic target="":
 
 # Run ALL test suites (native + WASM + fixtures + examples)
 test-all: lint test-native test-wasm test-examples
-    echo "=== ALL TESTS PASS ✅ (373 tests) ==="
+    echo "=== ALL TESTS PASS ✅ ==="
 
 # ─── Full Release Pipeline ──────────────────────────────────────────
 
