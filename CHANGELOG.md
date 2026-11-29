@@ -385,6 +385,37 @@ signed soul.
   and it is the only I/O in the check), read policies (`r` parsed and
   ignored), revocation, and key rotation.
 
+#### Fixed — the signerless write paths warned about nothing
+
+`put` is not the only way a value reaches the wire. `put_quorum` and
+`batch_put` build their own `updated_nodes` and call `Put::new` directly, so
+the signing transform in `put_inner` never sees them — and until now they
+emitted unsigned values into `~<pub>` **with no diagnostic at all**.
+
+That failure is worth shouting about because it is invisible from the caller's
+side: the frame is well-formed, the local store commits it, and the ack
+reports success — yet every Gun peer refuses it with *"Unverified data."*, so
+the value silently never crosses a peer boundary.
+
+- **All three signerless paths now route through one helper**,
+  `Node::warn_unsigned_signed_souls`, which logs one `error!` per signed soul
+  and returns a count. `put` previously had this loop inline; hoisting it means
+  a fourth write path cannot be added silently.
+- **Logged, not refused — deliberately, and for the same reason as `put`.**
+  Public-space writes are legitimate on these paths and a caller may be writing
+  a graph it holds no key for. The defect being guarded against is not "an
+  unsigned write happened"; it is "an unsigned write happened and nobody could
+  tell."
+- **The warning must not fire on public souls.** A gate that cries wolf on
+  every ordinary write gets skimmed, and then the one that matters is skimmed
+  too. Two tests pin the contract in both directions: two signed souls out of
+  four warn, and an all-public set warns zero times. The count is returned
+  rather than only logged precisely because a log line cannot be asserted.
+- **Reachability, stated honestly:** neither `put_quorum` nor `batch_put` has a
+  production caller in this crate today (tests and doc examples only). This is
+  the same unsigned-write class that R1/R2 closed on the main path, made loud
+  so it cannot reappear unnoticed once a caller does arrive.
+
 #### Breaking
 
 - **Minimum supported Rust version raised from 1.85 to 1.87.** This is not a

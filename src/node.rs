@@ -989,6 +989,12 @@ impl Node {
             Self::self_record(&self.inner.uid.read(), &value, updated_at);
         updated_nodes.insert(self_uid, self_children);
         self.add_parent_nodes(&mut updated_nodes, value, updated_at);
+        // No signer on this path. A `put_quorum` into a signed soul therefore
+        // emits bare values and bare ancestor links, which every Gun peer
+        // refuses. Logged rather than refused, for the same reason as `put`:
+        // public-space writes are legitimate here and the caller may not hold a
+        // key for this graph. Use `put_signed` for your own `~<pub>` graph.
+        Self::warn_unsigned_signed_souls(updated_nodes.keys(), "put_quorum");
         let my_addr = self.inner.addr.read().clone().unwrap();
         let put = Put::new(updated_nodes, None, my_addr.clone());
         let put_id = put.id.clone();
@@ -1162,15 +1168,7 @@ impl Node {
                 // graph this node does not own a key for. But a caller who
                 // MEANT to write their own graph gets a signal instead of a
                 // mystery.
-                for soul in updated_nodes.keys() {
-                    if matches!(soul_space(soul), SoulSpace::Signed(_)) {
-                        error!(
-                            "unsigned put into signed soul {} — peers will refuse this frame; \
-                             use put_signed() with the graph owner's key",
-                            soul
-                        );
-                    }
-                }
+                Self::warn_unsigned_signed_souls(updated_nodes.keys(), "put");
             }
         }
 
@@ -1235,6 +1233,43 @@ impl Node {
     ///
     /// `Err` if a soul is owned by a different key, or if signing fails. Both
     /// leave the put unsent.
+    /// Logs one `error!` per **signed** soul among `souls`, returning how many
+    /// were warned about.
+    ///
+    /// Every write path that supplies no signer routes through here, so a new
+    /// path cannot ship unsigned into `~<pub>` silently. That failure is worth
+    /// shouting about because it is invisible from the caller's side: the frame
+    /// is well-formed, the LOCAL store commits it, the ack reports success —
+    /// and every Gun peer refuses it with "Unverified data.", so the value
+    /// never crosses a peer boundary.
+    ///
+    /// The count is returned rather than only logged because a log line cannot
+    /// be asserted in a test, and this promise is exactly the kind that decays
+    /// quietly. Public, content-addressed and alias souls are legitimately
+    /// unsigned and must NOT warn — a blanket warning would be noise on every
+    /// public write and would train the reader to ignore it.
+    ///
+    /// # Arguments
+    ///
+    /// * `souls` - the soul names about to travel in this put.
+    /// * `what` - the write path's name, so the log identifies the caller.
+    fn warn_unsigned_signed_souls<'a, I>(souls: I, what: &str) -> usize
+    where
+        I: IntoIterator<Item = &'a String>,
+    {
+        let mut warned = 0usize;
+        for soul in souls {
+            if matches!(soul_space(soul), SoulSpace::Signed(_)) {
+                error!(
+                    "{what} wrote an unsigned value into signed soul {soul} — peers will \
+                     refuse this frame; use put_signed() with the graph owner's key"
+                );
+                warned += 1;
+            }
+        }
+        warned
+    }
+
     async fn sign_signed_souls(
         updated_nodes: &mut BTreeMap<String, Children>,
         pair: &crate::sea::KeyPair,
@@ -1356,6 +1391,10 @@ impl Node {
             // two is immaterial for storage (they touch disjoint souls), but
             // it is kept identical to `put` so the two paths read alike.
             leaf.add_parent_nodes(&mut updated_nodes, value, updated_at);
+            // Signerless, like `put`: warn per batch entry so the log names the
+            // path rather than leaving an unsigned signed-soul write to be
+            // discovered when a peer refuses the frame.
+            Self::warn_unsigned_signed_souls(updated_nodes.keys(), "batch_put");
 
             let my_addr = self.inner.addr.read().clone().unwrap();
             let put = Put::new(updated_nodes, None, my_addr);
@@ -1699,6 +1738,61 @@ mod tests {
     // that carries it, and `updated_at` is derived inside `put_inner` from a
     // monotonic clock. A test that hand-picks a state proves the signer can
     // sign *a* number, never that it signs the number the wire emits.
+
+    // ════════════════════════════════════════════════════════════════════
+    // THE SIGNERLESS WRITE PATHS MUST BE LOUD — not silent, not refused
+    // ════════════════════════════════════════════════════════════════════
+    //
+    // `put` is not the only way to reach the wire. `put_quorum` and
+    // `batch_put` build their own `updated_nodes` and call `Put::new`
+    // directly, so the signing transform in `put_inner` never sees them. When
+    // this helper was introduced, those two paths were emitting unsigned
+    // values into `~<pub>` with no log at all — the frame is well-formed, the
+    // local store commits it, the ack says success, and every Gun peer refuses
+    // it, so the value silently never leaves the box.
+    //
+    // Logging rather than refusing is deliberate and is the same decision as
+    // `put`: public-space writes are legitimate here, and a caller may write a
+    // graph it holds no key for. The failure this guards against is not "an
+    // unsigned write happened" — it is "an unsigned write happened and nobody
+    // could tell."
+    //
+    // These tests pin the helper's contract in BOTH directions, because a
+    // warning that fires on public souls would be noise on every ordinary
+    // write and would train the reader to ignore the one that matters.
+
+    #[test]
+    fn warn_unsigned_signed_souls_counts_only_signed_souls() {
+        let pubkey = format!("{}.{}", "A".repeat(43), "B".repeat(43));
+        // One signed root, one signed nested soul, one public, one alias.
+        let souls = [
+            format!("~{pubkey}"),
+            format!("~{pubkey}/secrets"),
+            "plain-public-soul".to_string(),
+            format!("~@{pubkey}"),
+        ];
+
+        let warned = Node::warn_unsigned_signed_souls(souls.iter(), "test-path");
+
+        // Only the two `~<pub>` souls are signed space; public and alias are not.
+        assert_eq!(
+            warned, 2,
+            "expected exactly the two signed souls to warn, got {warned}: {souls:?}"
+        );
+    }
+
+    /// The negative control: a put that touches NO signed soul must warn zero
+    /// times. Without this, a blanket `warned += 1` outside the `if` would pass
+    /// the test above and flood every ordinary public write in the library.
+    #[test]
+    fn warn_unsigned_signed_souls_is_silent_on_public_souls_only() {
+        let souls = ["public-a".to_string(), "public-b".to_string()];
+        assert_eq!(
+            Node::warn_unsigned_signed_souls(souls.iter(), "test-path"),
+            0,
+            "public-space writes must not warn — a noisy gate gets ignored"
+        );
+    }
 
     /// The envelope's signed `>` must be the state the put actually carries.
     ///
