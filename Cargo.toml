@@ -1,6 +1,6 @@
 [package]
 name = "beamdb"
-version = "0.19.2"
+version = "0.19.3"
 edition = "2024"
 repository = "https://github.com/retiform-labs/beam"
 homepage = "https://github.com/retiform-labs/beam"

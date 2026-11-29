@@ -7,12 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.19.3] — 2026-11-29 — SEA Signed-Space Hardening
+
+Security release. A signed-space verification review closed a series of
+authentication bypasses and two named write-path regressions, and made BEAM's
+SEA legible to a real Gun.js peer.
 
 ### Gun.js SEA — full cryptographic and certificate parity
 
-Twenty-five commits closing the gap between BEAM's SEA and what Gun.js
-actually puts on the wire. Every change was validated by executing real
+This release closes the gap between BEAM's SEA and what Gun.js actually puts
+on the wire. Every change was validated by executing real
 Gun.js v0.2020.1241 (`tests/wire-live/node_modules/gun`, vendored) rather
 than by reasoning about its source: `tests/sea_cross_impl_parity.rs` signs
 and verifies in both directions and fails if the two implementations ever
@@ -36,8 +40,9 @@ disagree.
 - **Signature hash depth.** BEAM signed the raw message; Gun.js signs
   `SHA256(SHA256(message))` (its `sha()` pre-hashes, then WebCrypto's ECDSA
   hashes again). Neither implementation could verify the other's signatures.
-  **The 0.17.0 entry below claims these semantics were "preserved" — they
-  were not; this is the fix for that regression, not a break.**
+  **The 0.9.0 "Crypto consolidation" entry below claims these semantics were
+  "preserved" — they were not; this is the fix for that regression, not a
+  break.**
 - **Signature encoding.** Gun.js emits the signature as **standard padded
   base64**; BEAM used URL-safe-no-pad, so a genuine Gun signature could not
   even be decoded. BEAM now signs standard-padded and verifies leniently
@@ -319,11 +324,17 @@ shape census is not a semantics census.**
   regression guards. `c1b`'s old premise ("legit accepted, transplant rejected")
   no longer describes the system, so it now asserts the property that IS true —
   new-format is refused at **any** key, so the legitimate case cannot be less
-  rejected than the transplant. ⚠️ `c6` (a soul of exactly `#`) is a **separate**
-  classification defect, still open, deliberately not conflated with this.
-- ⚠️ **The stronger fix is still owed:** `sign_value` must sign the LOCATION too
-  (old-format shape, as `cert_put` already does) across 4 production call sites.
-  The refusal stops the acceptance meanwhile and is not a substitute for it.
+  rejected than the transplant. **`c6` (a soul of exactly `#`) was a separate
+  classification defect and is now CLOSED** — see the §8.18 entry below; it is
+  recorded here so the two are not conflated.
+- **The stronger fix landed in this release.** All five production write sites
+  in `src/sea/user.rs` (`trust` · `secret` create · `grant` recipient · `grant`
+  owner backup · `secret` write) route through
+  `Node::put_signed_json(local, wire, pair)`, which signs
+  `{#: soul, .: key, :: payload, >: state}` — the location and the state.
+  `sign_value` remains as an orphan whose `{m,s}` output is refused in signed
+  space; retiring or completing it is a BEAM-to-BEAM wire-format change and is
+  not part of this release.
 
 #### Security — FIXED: a string encoding an object was accepted into signed space
 
@@ -392,6 +403,30 @@ signed soul.
   "confirmed absent" from "timed out." Deferred until a real consumer
   need appears — wire parity with Gun.js is the standing rule, and a NACK
   would be a BEAM-only wire extension Gun.js ignores.
+
+## [0.19.2] — 2026-10-25 — Retiform Rebrand
+
+Published 2026-10-25 without a CHANGELOG section and without a git tag; the
+section is reconstructed here from the fifteen commits `v0.19.1..27adb8c`. No
+functional or API changes: identity, packaging and CI only.
+
+### Changed
+- Package identity moved to Retiform Labs: repository and homepage URLs now
+  point at `retiform.dev` / the `retiform-labs` org.
+- npm distribution scope migrated to `@retiform/beamdb`; the unscoped `beamdb`
+  package is deprecated with a pointer to the new name.
+- README rebranded (organisation, domain, scope) and given a Sage Labs footer
+  plus a canonical Sponsors section.
+- `FUNDING.yml` refreshed: Bitcoin rail added, the non-standard `crypto:` key
+  replaced with a valid `custom:` list, native GitHub Sponsors key added.
+
+### Added
+- Gitea-native CI workflow, exercising a clean clone over the in-network Gitea
+  service rather than a LAN address.
+
+### Fixed
+- CI: Docker build unblocked and the wire-mirror job wired back in; the
+  `packages: write` permission granted so `GITHUB_TOKEN` can push to ghcr.io.
 
 ## [0.19.1] — 2026-09-23 — OPSEC Remediation
 
