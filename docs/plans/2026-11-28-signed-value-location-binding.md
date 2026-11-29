@@ -32,8 +32,12 @@
 | 8 | `grant()`/`secret()` write with `let _ = secret_node.put(signed)` — **the error is discarded**, so a refused relay is silent. | read |
 | 9 | Read path unwraps `{m,s}` at **three** sites (`user.rs:440`, `:676`, `:937`), each with an `else { outer }` fallback. Migrating the write format touches all three. | read |
 | 10 | `node.user()` is `pub fn` on `Node` (`user.rs:296`) — **public library API**, advertised in the README. Zero internal callers ≠ dead code. `examples/user_auth.rs` consumes it. | read + grep EXIT=1 outside `src/sea/` |
-| 11 | `self_record` (`node.rs:850`) puts the value at the node's **own `uid`** under `_`; `add_parent_nodes` gives ancestors a `Value::Link`. ⇒ the signed location is `{soul: own uid, key: "_", state: updated_at}`. | read |
+| 11 | ⚠️ **FALSIFIED, corrected this lap.** `self_record` (`node.rs:850`) does put the value at the node's own `uid` under `_` — **but `to_writer` (`message.rs:274`) SKIPS any soul whose only child is `_`.** So a leaf value never travels in its own soul: `add_parent_nodes` (`node.rs:885`) writes it **verbatim onto the PARENT soul** under the last path segment, and grandparents receive a `Value::Link`. ⇒ the emitted location is `{parent_soul, path_segment, state}`. `cert_put` in the accepted-value tests builds exactly this shape. | read + falsified by its own fixture |
 | 12 | `Node::put` computes `updated_at = next_state()` **internally** (`node.rs:1043`) ⇒ a signer cannot know the state before calling `put`. | read |
+
+| 13 | **⚠️ A SECOND, LARGER REGRESSION — measured this lap and registered as `defect_ancestor_link_is_refused_in_signed_space`.** `verify_sig` fails closed on ANY non-string value (`message.rs:1044`, `"unsigned non-envelope value in signed space (link or scalar)"`). A nested `Node::put` puts a `Value::Link` on the root soul, and the root is `SoulSpace::Signed`. ⇒ **every signed write at depth ≥ 2 is refused, independently of `{m,s}`.** `git log -S` dates that arm to `dfb4353` — **today, the same arc.** | read + measured |
+| 14 | Both refusals therefore break **BEAM↔BEAM relay of nested signed writes**, and the five bypass tests never caught it because they all use SHALLOW frames. | measured |
+| 15 | Gun's own `SEA.opt.pack` (`sea/index.js:219-227`) returns early via `opt.check(d)` for an already-parsed object, so a link reaches `SEA.verify` unverifiable. **What a live Gun peer does with a link in `~pub` space remains UNMEASURED** — four client probes hung on `user.create` (SEA handshake) and were abandoned rather than forced. | attempted, NOT a measurement |
 
 ### ⚠️ NAMED UNKNOWNS — do not fill these with a guess
 - **U1. Does BEAM's per-node `uid` equal the soul a Gun peer would use for the same logical path?** BEAM gives every node its own uid and links from the parent; Gun stores user space under one `~pub` soul with nested keys. **This is the deepest unknown and it gates whether full Gun interop is even reachable for nested signed writes.** NOT MEASURED.
@@ -96,6 +100,19 @@ native · wire_live · xparity · wire-mirror · wasm-pack · Playwright · clip
 - **R2 — accept `{m,s}` ONLY when its location is corroborated**, e.g. when the value was produced by this node and re-enters as an echo, or when a companion field carries the location. Risk: invents a mechanism Gun does not have; may be unimplementable offline (violates ruling D7 if it needs a store read).
 - **R3 — accept `{m,s}` in signed space but mark the record as `unbound`**, so the write lands and the ACL can refuse it at a higher layer. **Weakest security posture; named only so it is visibly rejected rather than silently chosen.**
 **Recommendation: R1 if T0=A; if T0=B, R2 or a scoped R1 (old format for new writes, `{m,s}` accepted read-only for legacy) — decided on T0's measurement, not now.**
+
+### T0 RESULT — **OUTCOME B, measured, twice** (R1 and R2 both confirmed)
+Both regressions are now registered as `defect_*` tests that assert the broken behaviour, so neither can fall off the record.
+
+### THE TWO FIXES, and what each may and may not claim
+
+**R1 — location-bound envelope.** `sign_value` must emit `{':': payload, '~': sig}` where the signature covers `{#, ., :, >}`. Requires the signer to know `{parent_soul, path_segment, state}`, which `Node::put` derives internally (`next_state()` at `node.rs:1043`) ⇒ **the signing has to move into (or be driven by) the put path.** This is the plan's T1.
+**What it may claim:** a Gun peer accepts the old-format envelope with an object payload — **MEASURED** (`SEA.sign({#,.,:,>})` round-trips a nested object intact).
+
+**R2 — accept same-graph links.** `verify_sig` should accept a `Value::Link` when the target stays inside the **same `~<pub>` graph**, and keep refusing a cross-owner link. A link is graph topology, not a value claim: it carries no payload, and the soul it points at is separately gated. Without this, BEAM refuses its own serializer's output (builder/parser round-trip, rule 72).
+**What it may claim:** BEAM↔BEAM relay works and the ACL invariant ("no unsigned VALUES") holds. **It must NOT be described as Gun parity** — Gun's link behaviour is U1, unmeasured.
+
+**⛔ NEITHER FIX MAY BE SHIPPED ALONE.** With R1 fixed and R2 broken the write still cannot cross a peer; with R2 fixed and R1 broken the envelope is still unbound and refused. They are one deliverable.
 
 ---
 
