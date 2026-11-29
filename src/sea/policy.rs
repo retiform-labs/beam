@@ -100,7 +100,12 @@ fn js_truthy(slot: &Option<String>) -> bool {
 /// - [`CertError::PlusRuleViolated`] — a lex admitted the pair, but its `+`
 ///   rule required the putter's key to appear in `path` or `key` and it does
 ///   not.
-pub fn policy_allows(policy: &Policy, path: &str, key: &str, putter: &str) -> Result<(), CertError> {
+pub fn policy_allows(
+    policy: &Policy,
+    path: &str,
+    key: &str,
+    putter: &str,
+) -> Result<(), CertError> {
     for lex in &policy.lexes {
         if !lex_matches_pair(lex, path, key) {
             continue;

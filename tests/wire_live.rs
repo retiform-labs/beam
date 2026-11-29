@@ -930,7 +930,6 @@ async fn gun_beam_bidirectional_convergence() {
     beam.stop();
 }
 
-
 // ---------------------------------------------------------------------------
 // Test: CERTIFICATE acceptance and rejection, from REAL gun wire fixtures
 // ---------------------------------------------------------------------------

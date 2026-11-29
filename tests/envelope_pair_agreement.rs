@@ -24,8 +24,8 @@
 //! and it goes red; loosen the reader and it goes red. Neither of the two
 //! per-surface tests can see the other half.
 
-use beam::message::Message;
 use beam::actor::Addr;
+use beam::message::Message;
 use beam::sea;
 use beam::types::Value;
 use serde_json::json;
@@ -153,7 +153,10 @@ async fn gate_and_reader_agree_on_the_ambiguous_shape() {
     };
     let mut envelope: serde_json::Value = serde_json::from_str(&blob).unwrap();
     assert!(envelope.get(":").is_some() && envelope.get("~").is_some());
-    assert!(envelope.get("m").is_none(), "control: a clean envelope has no `m`");
+    assert!(
+        envelope.get("m").is_none(),
+        "control: a clean envelope has no `m`"
+    );
     envelope["m"] = json!(attacker.to_string());
     let spliced = envelope.to_string();
 

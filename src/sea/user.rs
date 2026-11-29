@@ -78,8 +78,7 @@ impl User {
         let encrypted_auth = alias_data.get("auth").ok_or(SeaError::AuthFailed)?;
 
         let salt_decoded = if let Some(salt_b64) = alias_data.get("salt").and_then(|v| v.as_str()) {
-            decode_field(salt_b64, "alias salt")
-                .unwrap_or_else(|_| alias.as_bytes().to_vec())
+            decode_field(salt_b64, "alias salt").unwrap_or_else(|_| alias.as_bytes().to_vec())
         } else {
             alias.as_bytes().to_vec()
         };
@@ -718,7 +717,8 @@ pub async fn verify_trust(
         }
     };
 
-    let env: TrustEnv = serde_json::from_str(&cert_text).map_err(|_| SeaError::VerificationFailed)?;
+    let env: TrustEnv =
+        serde_json::from_str(&cert_text).map_err(|_| SeaError::VerificationFailed)?;
 
     let payload = verify_certificate_raw(env.m.get(), env.s, authority_pubkey)
         .map_err(|_| SeaError::VerificationFailed)?;
@@ -795,8 +795,7 @@ pub async fn accept_grant(
         // `m` is a JSON *string*, so `verify_sync` is byte-exact here: the
         // signed bytes are the string's content, which a parsed Value still
         // holds verbatim. No `_raw` variant is needed on this path.
-        verify_sync(&outer, owner_pubkey)
-            .map_err(|_| SeaError::VerificationFailed)?;
+        verify_sync(&outer, owner_pubkey).map_err(|_| SeaError::VerificationFailed)?;
 
         let msg = outer["m"]
             .as_str()
@@ -886,13 +885,9 @@ mod tests {
 
         // --- reproduce the OLD writer exactly ---
         let proof_input = format!("{}{}", alias, pass);
-        let legacy_raw = work_bytes_legacy(
-            proof_input.as_bytes(),
-            &salt,
-            WorkOptions::default(),
-        )
-        .await
-        .unwrap();
+        let legacy_raw = work_bytes_legacy(proof_input.as_bytes(), &salt, WorkOptions::default())
+            .await
+            .unwrap();
         let legacy_proof = super::encode_proof_legacy(&legacy_raw);
         let old_auth = super::encrypt_pass(&auth_data, &legacy_proof)
             .await
@@ -900,13 +895,10 @@ mod tests {
 
         // Sanity: the new derivation must NOT produce this same proof, or the
         // fixture would be unable to distinguish the pairing.
-        let new_proof = crate::sea::work::work(
-            proof_input.as_bytes(),
-            Some(&salt),
-            WorkOptions::default(),
-        )
-        .await
-        .unwrap();
+        let new_proof =
+            crate::sea::work::work(proof_input.as_bytes(), Some(&salt), WorkOptions::default())
+                .await
+                .unwrap();
         assert_ne!(
             new_proof, legacy_proof,
             "fixture cannot distinguish the derivations; pick a salt with high bytes"
@@ -948,13 +940,7 @@ mod tests {
         }
     }
 
-    async fn write_grant(
-        node: &mut Node,
-        owner_pub: &str,
-        path_key: &str,
-        leaf: &str,
-        text: &str,
-    ) {
+    async fn write_grant(node: &mut Node, owner_pub: &str, path_key: &str, leaf: &str, text: &str) {
         let mut n = node
             .get(&format!("~{}", owner_pub))
             .get("grant")
@@ -1096,9 +1082,14 @@ mod tests {
         let alice_pair = alice.pair();
         let bob_pair = bob.pair();
 
-        let text = read_grant(&mut node, &alice_pair.pub_key, "docs__shared", &bob_pair.pub_key)
-            .await
-            .expect("recipient copy must exist");
+        let text = read_grant(
+            &mut node,
+            &alice_pair.pub_key,
+            "docs__shared",
+            &bob_pair.pub_key,
+        )
+        .await
+        .expect("recipient copy must exist");
         let mut env: JsonValue = serde_json::from_str(&text).unwrap();
 
         // Corrupt the signature only. Ciphertext untouched.
@@ -1150,9 +1141,14 @@ mod tests {
         let alice_pair = alice.pair();
         let bob_pair = bob.pair();
 
-        let text = read_grant(&mut node, &alice_pair.pub_key, "docs__shared", &bob_pair.pub_key)
-            .await
-            .expect("recipient copy must exist");
+        let text = read_grant(
+            &mut node,
+            &alice_pair.pub_key,
+            "docs__shared",
+            &bob_pair.pub_key,
+        )
+        .await
+        .expect("recipient copy must exist");
         let mut env: JsonValue = serde_json::from_str(&text).unwrap();
 
         // Payload lives at `:` in the location envelope.
@@ -1541,9 +1537,14 @@ mod tests {
             .await
             .unwrap();
         alice.leave();
-        assert!(!alice.is_authenticated(), "control: leave() unauthenticated");
+        assert!(
+            !alice.is_authenticated(),
+            "control: leave() unauthenticated"
+        );
 
-        let res = alice.secret(&json!({"k": "v"}), "some/path", &mut node).await;
+        let res = alice
+            .secret(&json!({"k": "v"}), "some/path", &mut node)
+            .await;
         assert!(
             matches!(res, Err(SeaError::NotAuthenticated)),
             "an unauthenticated user must not be able to write a secret, got {res:?}"
@@ -1609,12 +1610,8 @@ mod tests {
     #[tokio::test]
     async fn verify_trust_is_false_when_no_certificate_exists() {
         let mut node = crate::Node::new();
-        let alice = User::create("alice_vt1", "passA", &mut node)
-            .await
-            .unwrap();
-        let bob = User::create("bob_vt1", "passB", &mut node)
-            .await
-            .unwrap();
+        let alice = User::create("alice_vt1", "passA", &mut node).await.unwrap();
+        let bob = User::create("bob_vt1", "passB", &mut node).await.unwrap();
         let alice_pair = alice.pair();
         let bob_pair = bob.pair();
 
@@ -1635,12 +1632,8 @@ mod tests {
     #[tokio::test]
     async fn verify_trust_is_false_for_an_uncertified_writer() {
         let mut node = crate::Node::new();
-        let alice = User::create("alice_vt2", "passA", &mut node)
-            .await
-            .unwrap();
-        let bob = User::create("bob_vt2", "passB", &mut node)
-            .await
-            .unwrap();
+        let alice = User::create("alice_vt2", "passA", &mut node).await.unwrap();
+        let bob = User::create("bob_vt2", "passB", &mut node).await.unwrap();
         let mallory = User::create("mallory_vt2", "passM", &mut node)
             .await
             .unwrap();
@@ -1684,12 +1677,8 @@ mod tests {
     #[tokio::test]
     async fn verify_trust_is_false_when_node_is_not_text() {
         let mut node = crate::Node::new();
-        let alice = User::create("alice_vt3", "passA", &mut node)
-            .await
-            .unwrap();
-        let bob = User::create("bob_vt3", "passB", &mut node)
-            .await
-            .unwrap();
+        let alice = User::create("alice_vt3", "passA", &mut node).await.unwrap();
+        let bob = User::create("bob_vt3", "passB", &mut node).await.unwrap();
         let alice_pair = alice.pair();
         let bob_pair = bob.pair();
 
@@ -1716,12 +1705,8 @@ mod tests {
     #[tokio::test]
     async fn verify_trust_errors_on_malformed_certificate_json() {
         let mut node = crate::Node::new();
-        let alice = User::create("alice_vt4", "passA", &mut node)
-            .await
-            .unwrap();
-        let bob = User::create("bob_vt4", "passB", &mut node)
-            .await
-            .unwrap();
+        let alice = User::create("alice_vt4", "passA", &mut node).await.unwrap();
+        let bob = User::create("bob_vt4", "passB", &mut node).await.unwrap();
         let alice_pair = alice.pair();
         let bob_pair = bob.pair();
 
@@ -1749,12 +1734,8 @@ mod tests {
     #[tokio::test]
     async fn verify_trust_none_path_uses_the_global_slot() {
         let mut node = crate::Node::new();
-        let alice = User::create("alice_vt5", "passA", &mut node)
-            .await
-            .unwrap();
-        let bob = User::create("bob_vt5", "passB", &mut node)
-            .await
-            .unwrap();
+        let alice = User::create("alice_vt5", "passA", &mut node).await.unwrap();
+        let bob = User::create("bob_vt5", "passB", &mut node).await.unwrap();
         let alice_pair = alice.pair();
         let bob_pair = bob.pair();
 

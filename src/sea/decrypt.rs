@@ -48,8 +48,8 @@ pub async fn decrypt(
         .ok_or_else(|| SeaError::Decryption("missing s".to_string()))?;
 
     // Decode from base64 — standard padded or URL-safe unpadded.
-    let ciphertext = decode_lenient(ct)
-        .map_err(|_| SeaError::Decryption("invalid ct base64".to_string()))?;
+    let ciphertext =
+        decode_lenient(ct).map_err(|_| SeaError::Decryption("invalid ct base64".to_string()))?;
     let nonce_bytes =
         decode_lenient(iv).map_err(|_| SeaError::Decryption("invalid iv base64".to_string()))?;
     let salt_bytes =
@@ -128,11 +128,10 @@ pub async fn decrypt_symmetric(encrypted: &Value, key: &[u8]) -> Result<Value, S
 
     let key_owned = key.to_vec();
 
-    let plaintext = tokio::task::spawn_blocking(move || {
-        aes_gcm_decrypt(&key_owned, &nonce_bytes, &ciphertext)
-    })
-    .await
-    .map_err(|e| SeaError::Crypto(format!("task join error: {}", e)))?;
+    let plaintext =
+        tokio::task::spawn_blocking(move || aes_gcm_decrypt(&key_owned, &nonce_bytes, &ciphertext))
+            .await
+            .map_err(|e| SeaError::Crypto(format!("task join error: {}", e)))?;
 
     let plaintext = plaintext?;
 

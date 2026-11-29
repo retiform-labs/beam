@@ -32,13 +32,13 @@ mod tokio_time;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod migration;
 
+pub mod lww;
 mod node;
 mod router;
 #[cfg(feature = "webrtc")]
 mod stun;
 pub mod types;
 pub mod utils; // pub for benchmarking
-pub mod lww;
 pub use dup::Dup;
 pub use sentinel::{ACK, ERR, QUORUM_MET, REPLAY_COMPLETE};
 pub mod sea;

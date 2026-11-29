@@ -121,12 +121,13 @@ pub fn resolve_values(
         // Equal timestamps → Gun.js's lexicographic wire comparison.
         // `Greater` means the incoming encoding sorts above the incumbent's,
         // which is the only case Gun's `<=` test lets through.
-        Some(Ordering::Equal) => match crate::message::gun_wire_json_cmp(incoming_value, existing_value)
-        {
-            Ordering::Greater => LwwOutcome::Replace,
-            // Equal encodings are indistinguishable — stay stable.
-            Ordering::Less | Ordering::Equal => LwwOutcome::Keep,
-        },
+        Some(Ordering::Equal) => {
+            match crate::message::gun_wire_json_cmp(incoming_value, existing_value) {
+                Ordering::Greater => LwwOutcome::Replace,
+                // Equal encodings are indistinguishable — stay stable.
+                Ordering::Less | Ordering::Equal => LwwOutcome::Keep,
+            }
+        }
         // `partial_cmp` returns `None` only when a side is NaN. `NodeData`
         // documents finite timestamps, but a hostile frame could carry NaN
         // through `f64` parsing, and a panic here would take down the actor.

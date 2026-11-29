@@ -386,14 +386,14 @@ impl WasmNodeFsStorage {
         if self.db_ready.load(Ordering::SeqCst) {
             for put in batch.puts.iter() {
                 for (node_id, _update_data) in put.updated_nodes.iter() {
-                // Skip control node ids here too. The cache loop above
-                // already skips them; this loop reads the CACHE and
-                // serialises it, so an unguarded iteration writes an
-                // `unwrap_or_default()` EMPTY node for `_ack` &c. and
-                // materialises mesh machinery on disk as user data.
-                if crate::lww::is_control_node_id(node_id) {
-                    continue;
-                }
+                    // Skip control node ids here too. The cache loop above
+                    // already skips them; this loop reads the CACHE and
+                    // serialises it, so an unguarded iteration writes an
+                    // `unwrap_or_default()` EMPTY node for `_ack` &c. and
+                    // materialises mesh machinery on disk as user data.
+                    if crate::lww::is_control_node_id(node_id) {
+                        continue;
+                    }
                     // `_update_data` is intentionally unused here — we
                     // read from the cache (which already contains the
                     // merged result) rather than the individual update.
@@ -563,7 +563,11 @@ mod lww_tests {
     }
 
     fn read(storage: &WasmNodeFsStorage, node: &str, key: &str) -> Option<NodeData> {
-        storage.cache.read().get(node).and_then(|c| c.get(key).cloned())
+        storage
+            .cache
+            .read()
+            .get(node)
+            .and_then(|c| c.get(key).cloned())
     }
 
     /// * The convergence falsifier: same two equal-timestamp puts in both
@@ -582,7 +586,10 @@ mod lww_tests {
         rev.handle_put(put_of("n", "k", data("a", 42.0)), &c);
         let r = read(&rev, "n", "k").map(|n| n.value);
 
-        assert_eq!(f, r, "wasm_node_fs must converge regardless of arrival order");
+        assert_eq!(
+            f, r,
+            "wasm_node_fs must converge regardless of arrival order"
+        );
         assert_eq!(f, Some(Value::Text("b".to_string())));
     }
 

@@ -175,10 +175,7 @@ async fn signed_put_frame_passes_the_inbound_gate_at_depth_3() {
 
     // EVERY ancestor must carry a signed envelope whose payload is the link.
     // A bare `{"#": …}` anywhere in this ladder is the R2 defect.
-    for (name, text, expected) in [
-        ("a", &a_link, &lvl1),
-        ("b", &b_link, &lvl2),
-    ] {
+    for (name, text, expected) in [("a", &a_link, &lvl1), ("b", &b_link, &lvl2)] {
         let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
         assert!(
             parsed.get(":").is_some() && parsed.get("~").is_some(),
@@ -667,7 +664,9 @@ async fn put_signed_emits_a_depth_3_ladder_the_gate_accepts() {
     let mut bare_links: Vec<String> = Vec::new();
     for wire in &frames {
         let parsed: serde_json::Value = serde_json::from_str(wire).unwrap();
-        let Some(put) = parsed.get("put") else { continue };
+        let Some(put) = parsed.get("put") else {
+            continue;
+        };
         for (soul, node_val) in put.as_object().unwrap() {
             let Some(children) = node_val.as_object() else {
                 continue;

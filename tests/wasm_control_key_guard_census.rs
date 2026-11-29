@@ -175,9 +175,8 @@ fn mentions_control_test(line: &str) -> bool {
 /// condition is negated.
 fn body_has_effective_guard(body: &[String]) -> bool {
     for (i, line) in body.iter().enumerate() {
-        let is_divergence = line.contains("continue")
-            || line.contains("break")
-            || line.contains("return");
+        let is_divergence =
+            line.contains("continue") || line.contains("break") || line.contains("return");
         if !is_divergence {
             continue;
         }
@@ -402,23 +401,27 @@ fn census_instrument_is_live() {
         "a commented-out guard must NOT satisfy the pipeline"
     );
     assert!(
-        !body_has_effective_guard(&[
-            "if !node_id.is_empty() && !node_id.starts_with('_') {",
-            "    continue;",
-            "}",
-        ]
-        .map(String::from)),
+        !body_has_effective_guard(
+            &[
+                "if !node_id.is_empty() && !node_id.starts_with('_') {",
+                "    continue;",
+                "}",
+            ]
+            .map(String::from)
+        ),
         "a NEGATED inline guard must NOT satisfy the detector"
     );
     // ...and the inline spelling MUST be accepted, or a correct adapter that
     // deliberately avoids the helper (fjall) is reported as broken.
     assert!(
-        body_has_effective_guard(&[
-            "if !node_id.is_empty() && node_id.starts_with('_') {",
-            "    continue;",
-            "}",
-        ]
-        .map(String::from)),
+        body_has_effective_guard(
+            &[
+                "if !node_id.is_empty() && node_id.starts_with('_') {",
+                "    continue;",
+                "}",
+            ]
+            .map(String::from)
+        ),
         "the inline predicate must be accepted — fjall writes it deliberately"
     );
 }

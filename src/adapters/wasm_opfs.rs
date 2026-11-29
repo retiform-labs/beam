@@ -400,14 +400,14 @@ impl WasmOpfsStorage {
             if let Some(dir) = root_dir {
                 for put in batch.puts.iter() {
                     for (node_id, _update_data) in put.updated_nodes.iter() {
-                    // Skip control node ids here too. The cache loop above
-                    // already skips them; this loop reads the CACHE and
-                    // serialises it, so an unguarded iteration writes an
-                    // `unwrap_or_default()` EMPTY node for `_ack` &c. and
-                    // materialises mesh machinery on disk as user data.
-                    if crate::lww::is_control_node_id(node_id) {
-                        continue;
-                    }
+                        // Skip control node ids here too. The cache loop above
+                        // already skips them; this loop reads the CACHE and
+                        // serialises it, so an unguarded iteration writes an
+                        // `unwrap_or_default()` EMPTY node for `_ack` &c. and
+                        // materialises mesh machinery on disk as user data.
+                        if crate::lww::is_control_node_id(node_id) {
+                            continue;
+                        }
                         let file_name = WasmOpfsStorage::safe_name(node_id);
                         let children = self.cache.read().get(node_id).cloned().unwrap_or_default();
                         let bytes = WasmOpfsStorage::serialize_children(&children);
@@ -625,7 +625,11 @@ mod lww_tests {
     }
 
     fn read(storage: &WasmOpfsStorage, node: &str, key: &str) -> Option<NodeData> {
-        storage.cache.read().get(node).and_then(|c| c.get(key).cloned())
+        storage
+            .cache
+            .read()
+            .get(node)
+            .and_then(|c| c.get(key).cloned())
     }
 
     /// * The convergence falsifier: same two equal-timestamp puts in both

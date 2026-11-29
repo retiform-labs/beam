@@ -46,10 +46,10 @@
 //! `sea::verify`, or `sea::certify` did not silently break wire compatibility.
 
 use beam::sea::{
-    certify, generate_pair, is_pubkey_certified, sign, verify_certificate, verify_certificate_raw,
-    verify_sync_raw, KeyPair,
+    KeyPair, certify, generate_pair, is_pubkey_certified, sign, verify_certificate,
+    verify_certificate_raw, verify_sync_raw,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,8 +112,11 @@ fn run_probe(req: &Value) -> Value {
         "beam_sea_parity_req_{}_{n}.json",
         std::process::id()
     ));
-    std::fs::write(&req_path, serde_json::to_vec(req).expect("serialize request"))
-        .expect("write request file");
+    std::fs::write(
+        &req_path,
+        serde_json::to_vec(req).expect("serialize request"),
+    )
+    .expect("write request file");
 
     let out = Command::new(node_bin())
         .arg(&probe)
@@ -245,7 +248,8 @@ async fn direction_a_beam_signs_gun_verifies() {
 
     let verified = run_probe(&json!({"op": "verify", "pub": pub_key, "m": m, "s": s}));
     assert_eq!(
-        verified["ok"], json!(true),
+        verified["ok"],
+        json!(true),
         "gun.js REJECTED a BEAM signature -- Direction A parity is broken. probe said: {verified}"
     );
     assert_eq!(
@@ -336,8 +340,7 @@ async fn direction_f1_gun_accepts_beam_located_envelope() {
     control_env_map.insert(":".to_string(), payload.clone());
     control_env_map.insert("~".to_string(), json!(control_sig));
     let control_env = Value::Object(control_env_map).to_string();
-    let control_verdict =
-        gun_verdict(&pub_key, &soul, key, &payload, &control_env, control_state);
+    let control_verdict = gun_verdict(&pub_key, &soul, key, &payload, &control_env, control_state);
     assert_eq!(
         control_verdict["accepted"],
         json!(true),
@@ -422,7 +425,10 @@ async fn direction_b_gun_signs_beam_verifies() {
 
     let verified = verify_sync_raw(m_text, s, &pair.pub_key)
         .expect("BEAM REJECTED a gun.js signature -- Direction B parity is broken");
-    assert_eq!(verified, payload, "BEAM verified but returned different data");
+    assert_eq!(
+        verified, payload,
+        "BEAM verified but returned different data"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +501,8 @@ async fn direction_c1_beam_certifies_gun_verifies() {
 
     let verified = run_probe(&json!({"op": "verify", "pub": pub_key, "m": m, "s": s}));
     assert_eq!(
-        verified["ok"], json!(true),
+        verified["ok"],
+        json!(true),
         "gun.js REJECTED a BEAM block-shaped certificate -- Direction C1 broken. probe: {verified}"
     );
     // gun returns the parsed certificate object; assert the payload survived.
@@ -587,7 +594,9 @@ async fn direction_e1_beam_single_cert_certifies_under_gun_predicate() {
     let s = cert["s"].as_str().expect("cert s is a string");
 
     // Step 1: gun verifies the signature over the bytes BEAM signed.
-    let verified = run_probe(&json!({"op": "verify", "pub": pub_key, "m": serde_json::from_str::<Value>(m).unwrap(), "s": s}));
+    let verified = run_probe(
+        &json!({"op": "verify", "pub": pub_key, "m": serde_json::from_str::<Value>(m).unwrap(), "s": s}),
+    );
     assert_eq!(
         verified["ok"],
         json!(true),
@@ -716,8 +725,14 @@ async fn direction_d_forged_signature_rejected_by_both() {
         verify_sync_raw(&m_text, &good_s, &pair.pub_key).is_ok(),
         "control failed: BEAM rejects its own genuine signature"
     );
-    let control = run_probe(&json!({"op": "verify", "pub": pair.pub_key, "m": serde_json::from_str::<Value>(&m_text).unwrap(), "s": good_s}));
-    assert_eq!(control["ok"], json!(true), "control failed: gun rejects a genuine signature");
+    let control = run_probe(
+        &json!({"op": "verify", "pub": pair.pub_key, "m": serde_json::from_str::<Value>(&m_text).unwrap(), "s": good_s}),
+    );
+    assert_eq!(
+        control["ok"],
+        json!(true),
+        "control failed: gun rejects a genuine signature"
+    );
 
     // BEAM must reject the forged one.
     assert!(
@@ -732,7 +747,8 @@ async fn direction_d_forged_signature_rejected_by_both() {
         "s": forged_s,
     }));
     assert_eq!(
-        node_forged["ok"], json!(false),
+        node_forged["ok"],
+        json!(false),
         "gun.js ACCEPTED a forged signature"
     );
 }
@@ -768,7 +784,8 @@ async fn direction_d_single_hash_signature_rejected_by_both() {
         "s": s,
     }));
     assert_eq!(
-        node["ok"], json!(false),
+        node["ok"],
+        json!(false),
         "gun.js ACCEPTED a single-hash signature -- surprising; re-measure the hash depth"
     );
 }
@@ -999,7 +1016,10 @@ async fn direction_f2_gun_encrypts_beam_decrypts() {
     let decrypted = decrypt(&envelope, &pair, None)
         .await
         .unwrap_or_else(|e| panic!("BEAM COULD NOT DECRYPT a gun envelope -- Direction F2 is broken: {e:?}\nenvelope={envelope}"));
-    assert_eq!(decrypted, payload, "BEAM decrypted but returned different data");
+    assert_eq!(
+        decrypted, payload,
+        "BEAM decrypted but returned different data"
+    );
 }
 
 /// Direction F3 — the shared-secret (ECDH) path interops, which is a DIFFERENT
@@ -1053,7 +1073,9 @@ async fn direction_f3_shared_secret_interops_both_ways() {
     }));
     let opened = decrypt(&gun_env, &bob, Some(&a_epub))
         .await
-        .unwrap_or_else(|e| panic!("BEAM could not open a gun shared-secret envelope: {e:?}\nenv={gun_env}"));
+        .unwrap_or_else(|e| {
+            panic!("BEAM could not open a gun shared-secret envelope: {e:?}\nenv={gun_env}")
+        });
     assert_eq!(opened, payload);
 
     // Step 3: BEAM encrypts to Alice; gun opens it with the same DH string.
@@ -1090,7 +1112,7 @@ async fn direction_f3_shared_secret_interops_both_ways() {
 #[ignore = "requires Node.js + vendored gun (tests/wire-live); run with --ignored"]
 async fn direction_f6_work_kdf_matches_gun() {
     use base64::prelude::*;
-    use beam::sea::{work, WorkOptions};
+    use beam::sea::{WorkOptions, work};
 
     // Fixed salt so both sides derive from identical input.
     let salt: [u8; 9] = [0x00, 0x7f, 0x80, 0xff, 0x41, 0x42, 0x43, 0x44, 0x45];
@@ -1147,7 +1169,10 @@ async fn direction_f4_old_url_safe_envelope_still_decrypts() {
         let raw = decode_any(env[field].as_str().unwrap());
         legacy[field] = json!(BASE64_URL_SAFE_NO_PAD.encode(&raw));
     }
-    assert_ne!(legacy["ct"], env["ct"], "fixture is INERT: re-encoding changed nothing");
+    assert_ne!(
+        legacy["ct"], env["ct"],
+        "fixture is INERT: re-encoding changed nothing"
+    );
 
     let decrypted = decrypt(&legacy, &pair, None)
         .await
@@ -1184,7 +1209,11 @@ async fn direction_f5_tampered_envelope_rejected_by_both() {
         "op": "decrypt", "pub": pub_key, "priv": priv_key,
         "epub": epub, "epriv": epriv, "envelope": env,
     }));
-    assert_eq!(control["ok"], json!(true), "control failed: gun rejects a genuine BEAM envelope");
+    assert_eq!(
+        control["ok"],
+        json!(true),
+        "control failed: gun rejects a genuine BEAM envelope"
+    );
 
     assert_standard_base64(&env, "Direction F5 control");
 
@@ -1203,7 +1232,11 @@ async fn direction_f5_tampered_envelope_rejected_by_both() {
         "op": "decrypt", "pub": pub_key, "priv": priv_key,
         "epub": epub, "epriv": epriv, "envelope": tampered,
     }));
-    assert_eq!(node["ok"], json!(false), "gun.js ACCEPTED a tampered ciphertext");
+    assert_eq!(
+        node["ok"],
+        json!(false),
+        "gun.js ACCEPTED a tampered ciphertext"
+    );
 }
 
 // ─── Direction G: signed-space classification ──────────────────────────────
@@ -1412,7 +1445,12 @@ async fn assert_lossy_path_accepts_gun_cert(
     want_keys: &[&str],
 ) {
     let pair = generate_pair().await.expect("BEAM pair");
-    let signed = run_probe(&gun_certify_with(&pair.pub_key, &pair.priv_key, policy, opt));
+    let signed = run_probe(&gun_certify_with(
+        &pair.pub_key,
+        &pair.priv_key,
+        policy,
+        opt,
+    ));
 
     let m_value = signed.get("m").cloned().expect("probe m");
     let m_text = signed["m_text"].as_str().expect("probe m_text");
@@ -1461,11 +1499,8 @@ async fn assert_lossy_path_accepts_gun_cert(
     // cert TEXT, `serde_json::from_str`s it into a `Value`, and calls
     // `verify_certificate` on that parsed value. Reconstructing the parsed
     // envelope here is reconstructing the real call path, not an approximation.
-    let envelope: Value = serde_json::from_str(&format!(
-        "{{\"m\":{m_text},\"s\":{}}}",
-        json!(s)
-    ))
-    .expect("rebuild envelope");
+    let envelope: Value = serde_json::from_str(&format!("{{\"m\":{m_text},\"s\":{}}}", json!(s)))
+        .expect("rebuild envelope");
 
     match verify_certificate(&envelope, &pair.pub_key) {
         Ok(payload) => {
@@ -1604,9 +1639,15 @@ fn load_cert_sign_order_fixture() -> CertSignOrderFixture {
     .expect("fixtures/cert_sign_order.json (run tests/wire-live/gen_cert_sign_order.mjs)");
     let v: Value = serde_json::from_str(&raw).expect("cert_sign_order.json parses");
     CertSignOrderFixture {
-        yson_m: v["yson"]["m_text"].as_str().expect("yson.m_text").to_string(),
+        yson_m: v["yson"]["m_text"]
+            .as_str()
+            .expect("yson.m_text")
+            .to_string(),
         yson_s: v["yson"]["s"].as_str().expect("yson.s").to_string(),
-        plain_m: v["plain"]["m_text"].as_str().expect("plain.m_text").to_string(),
+        plain_m: v["plain"]["m_text"]
+            .as_str()
+            .expect("plain.m_text")
+            .to_string(),
         plain_s: v["plain"]["s"].as_str().expect("plain.s").to_string(),
         pub_key: v["pub"].as_str().expect("pub").to_string(),
     }

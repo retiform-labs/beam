@@ -625,7 +625,11 @@ mod lww_tests {
     }
 
     fn read(storage: &WasmIdbStorage, node: &str, key: &str) -> Option<NodeData> {
-        storage.cache.read().get(node).and_then(|c| c.get(key).cloned())
+        storage
+            .cache
+            .read()
+            .get(node)
+            .and_then(|c| c.get(key).cloned())
     }
 
     /// * The convergence falsifier: same two equal-timestamp puts in both

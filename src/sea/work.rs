@@ -196,7 +196,10 @@ mod tests {
         // gun's `Buffer.from(result,'binary').toString('base64')`. Measured
         // 2026-11-28 against gun v0.2020.1241: 88 chars, ends `==`.
         assert_eq!(result.len(), 88);
-        assert!(result.ends_with("=="), "gun's work output is padded: {result}");
+        assert!(
+            result.ends_with("=="),
+            "gun's work output is padded: {result}"
+        );
         assert!(
             !result.contains('-') && !result.contains('_'),
             "url-safe alphabet would not match gun: {result}"

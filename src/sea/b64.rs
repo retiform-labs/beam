@@ -31,8 +31,8 @@
 //! fail the tag.
 
 use base64::alphabet;
-use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::prelude::*;
 
 /// The standard (`+/`) alphabet, indifferent about padding on decode.
@@ -130,10 +130,15 @@ mod tests {
         // and `TextEncoder().encode(..)`, the byte string 00 7f c2 80 c3 bf
         // 41 42 43 44 45. This test pins that exact expansion.
         let mut out = Vec::new();
-        push_latin1_as_utf8(&mut out, &[0x00, 0x7f, 0x80, 0xff, 0x41, 0x42, 0x43, 0x44, 0x45]);
+        push_latin1_as_utf8(
+            &mut out,
+            &[0x00, 0x7f, 0x80, 0xff, 0x41, 0x42, 0x43, 0x44, 0x45],
+        );
         assert_eq!(
             out,
-            vec![0x00, 0x7f, 0xc2, 0x80, 0xc3, 0xbf, 0x41, 0x42, 0x43, 0x44, 0x45]
+            vec![
+                0x00, 0x7f, 0xc2, 0x80, 0xc3, 0xbf, 0x41, 0x42, 0x43, 0x44, 0x45
+            ]
         );
     }
 

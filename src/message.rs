@@ -1054,7 +1054,6 @@ impl Message {
             // The graph owner's key — see the `owner_key` derivation above.
             let key = owner_key;
 
-
             // ─── WRITE-CERTIFICATE GATE ────────────────────────────────
             //
             // This is the ONLY place the `+` (certificate) and `*` (putter
@@ -1142,8 +1141,8 @@ impl Message {
                 let payload = crate::sea::verify_sync_raw(cert_env.m.get(), cert_env.s, key)
                     .map_err(|_| "certificate did not verify under the graph owner")?;
 
-                let cert = crate::sea::parse_certificate(&payload)
-                    .map_err(|_| "malformed certificate")?;
+                let cert =
+                    crate::sea::parse_certificate(&payload).map_err(|_| "malformed certificate")?;
 
                 let put_state = timestamp.as_f64().unwrap_or(0.0);
                 crate::sea::check_cert(
@@ -2477,8 +2476,8 @@ mod tests {
             "thing",
             json!("pwned"),
             1000.0,
-            None,                       // no certificate
-            Some(&attacker.pub_key),    // but claims to be the putter
+            None,                    // no certificate
+            Some(&attacker.pub_key), // but claims to be the putter
         )
         .await;
 
@@ -2748,16 +2747,7 @@ mod tests {
         let owner = crate::sea::generate_pair().await.unwrap();
         let soul = format!("~{}/shared", owner.pub_key);
 
-        let msg = cert_put(
-            &owner,
-            &soul,
-            "thing",
-            json!("hello"),
-            1000.0,
-            None,
-            None,
-        )
-        .await;
+        let msg = cert_put(&owner, &soul, "thing", json!("hello"), 1000.0, None, None).await;
 
         assert!(
             Message::try_from(&msg, Addr::noop(), true).is_ok(),
@@ -2778,8 +2768,7 @@ mod tests {
         // gun peer (and, post-F1, no BEAM gate) will accept it. This fixture
         // used to hand-build the object through `json!`, which renders an
         // integral `f64` as `1000.0`.
-        let preimage =
-            crate::sea::located_preimage(&soul, "thing", &json!("hello"), 1000.0);
+        let preimage = crate::sea::located_preimage(&soul, "thing", &json!("hello"), 1000.0);
         let sig = crate::sea::sign::sign_bytes(preimage.as_bytes(), &owner)
             .await
             .unwrap();
@@ -2815,7 +2804,7 @@ mod tests {
     // re-proves the agreement against the live vendored copy, which is the
     // assertion that actually holds this table honest.
 
-    use super::{claimed_pubkey, soul_space, SoulSpace};
+    use super::{SoulSpace, claimed_pubkey, soul_space};
     use base64::Engine as _;
     use base64::prelude::BASE64_STANDARD;
 
@@ -2851,11 +2840,11 @@ mod tests {
             ("~@alias.pub", Some(".alias")),
             ("~@", Some(".")),
             // ── NOT signed space ──
-            ("abc~def", None),      // only ONE part after the ~
-            ("~", None),            // segment [1] is absent
-            ("", None),             // empty soul
-            ("~~a.b", None),        // segment [1] is "~a.b" -> still one part
-            ("~a", None),           // one part, no dot
+            ("abc~def", None), // only ONE part after the ~
+            ("~", None),       // segment [1] is absent
+            ("", None),        // empty soul
+            ("~~a.b", None),   // segment [1] is "~a.b" -> still one part
+            ("~a", None),      // one part, no dot
             ("plainpublicsoul", None),
             ("a", None),
         ];
@@ -2896,10 +2885,10 @@ mod tests {
 
         for public in [
             "plainpublicsoul",
-            "abc~def",  // one part after ~
-            "~a",       // one part
-            "~~a.b",    // segment[1] = "~a.b", one part
-            "~",        // nothing after ~
+            "abc~def", // one part after ~
+            "~a",      // one part
+            "~~a.b",   // segment[1] = "~a.b", one part
+            "~",       // nothing after ~
             "",
         ] {
             assert_eq!(soul_space(public), SoulSpace::Public, "soul {public:?}");
@@ -3007,7 +2996,9 @@ mod tests {
             "gun's hex fallback must be accepted, not just base64"
         );
         // Uppercase hex too — the decoder is case-insensitive, as gun's is.
-        assert!(Message::verify_content_hash("#", &format!("k#{}", hex.to_uppercase()), &value).is_ok());
+        assert!(
+            Message::verify_content_hash("#", &format!("k#{}", hex.to_uppercase()), &value).is_ok()
+        );
 
         // The preimage that must NOT verify: the JSON-quoted form. Measured:
         // gun refuses it. This pins that the raw form above is not an accident.
@@ -3067,8 +3058,11 @@ mod tests {
         // 8. Uppercase base64 is a DIFFERENT string, so it must not match by
         //    accident of a case-insensitive comparison — base64 is compared
         //    exactly, only HEX is case-insensitive.
-        assert!(Message::verify_content_hash("#", &format!("k#{}", good.to_uppercase()), &value).is_err()
-            || good.to_uppercase() == good);
+        assert!(
+            Message::verify_content_hash("#", &format!("k#{}", good.to_uppercase()), &value)
+                .is_err()
+                || good.to_uppercase() == good
+        );
     }
 
     /// A `#` soul routes to `ContentAddressed`, and a soul that is BOTH signed
@@ -3401,41 +3395,99 @@ mod tests {
     #[test]
     fn adversarial_value_shapes_never_reach_the_signed_graph() {
         let out = vec![
-        // A1: `_` is present but `>` is a STRING not an object
-        t("A1 >is-string", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":"nope"},"k":"x"}},"#":"a1"}"##),
-        // A2: `_` is a string
-        t("A2 _is-string", r##"{"put":{"~abc.def":{"_":"nope","k":"x"}},"#":"a2"}"##),
-        // A3: node is an ARRAY not an object
-        t("A3 node-is-array", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"x"}},"#":"a3"}"##),
-        // A4: value is a string that parses to an ARRAY (not object)
-        t("A4 value-array", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"[1,2,3]"}},"#":"a4"}"##),
-        // A5: value is a string that parses to a NUMBER
-        t("A5 value-number", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"42"}},"#":"a5"}"##),
-        // A6: value parses to object with only "m" (no "s")
-        t("A6 m-no-s", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\"m\":\"x\"}"}},"#":"a6"}"##),
-        // A7: value parses to object with "s" as non-string
-        t("A7 s-not-str", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\"m\":{\"a\":1},\"s\":123}"}},"#":"a7"}"##),
-        // A8: value parses to object with ":" only (no "~")
-        t("A8 colon-no-tilde", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\":\":\"x\"}"}},"#":"a8"}"##),
-        // A9: `>` names the key but node value is a LINK object (not string)
-        t("A9 value-link", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":{"#":"~abc.def"}}},"#":"a9"}"##),
-        // A10: `>` names a key, node has TWO children (one envelope-free)
-        t("A10 two-kids", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1,"j":2}},"k":"{\"m\":\"x\",\"s\":\"y\"}","j":"{}"}},"#":"a10"}"##),
-        // A11: nested object deeper
-        t("A11 nested", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\"a\":{\"m\":\"x\",\"s\":\"y\"}}"}},"#":"a11"}"##),
-        // A12: `_` present, `>` empty object, but child named "" (empty key)
-        t("A12 empty-key", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"":1}},"":"x"}},"#":"a12"}"##),
-        // A13: uppercase/tilde confusion -> "~ABC.DEF" soul
-        t("A13 uppercase", r##"{"put":{"~ABC.DEF":{"_":{"#":"~ABC.DEF",">":{"k":1}},"k":"{}"}},"#":"a13"}"##),
-        // A14: null value
-        t("A14 null", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":null}},"#":"a14"}"##),
-        // A15: bool value
-        t("A15 bool", r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":true}},"#":"a15"}"##),
+            // A1: `_` is present but `>` is a STRING not an object
+            t(
+                "A1 >is-string",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":"nope"},"k":"x"}},"#":"a1"}"##,
+            ),
+            // A2: `_` is a string
+            t(
+                "A2 _is-string",
+                r##"{"put":{"~abc.def":{"_":"nope","k":"x"}},"#":"a2"}"##,
+            ),
+            // A3: node is an ARRAY not an object
+            t(
+                "A3 node-is-array",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"x"}},"#":"a3"}"##,
+            ),
+            // A4: value is a string that parses to an ARRAY (not object)
+            t(
+                "A4 value-array",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"[1,2,3]"}},"#":"a4"}"##,
+            ),
+            // A5: value is a string that parses to a NUMBER
+            t(
+                "A5 value-number",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"42"}},"#":"a5"}"##,
+            ),
+            // A6: value parses to object with only "m" (no "s")
+            t(
+                "A6 m-no-s",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\"m\":\"x\"}"}},"#":"a6"}"##,
+            ),
+            // A7: value parses to object with "s" as non-string
+            t(
+                "A7 s-not-str",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\"m\":{\"a\":1},\"s\":123}"}},"#":"a7"}"##,
+            ),
+            // A8: value parses to object with ":" only (no "~")
+            t(
+                "A8 colon-no-tilde",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\":\":\"x\"}"}},"#":"a8"}"##,
+            ),
+            // A9: `>` names the key but node value is a LINK object (not string)
+            t(
+                "A9 value-link",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":{"#":"~abc.def"}}},"#":"a9"}"##,
+            ),
+            // A10: `>` names a key, node has TWO children (one envelope-free)
+            t(
+                "A10 two-kids",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1,"j":2}},"k":"{\"m\":\"x\",\"s\":\"y\"}","j":"{}"}},"#":"a10"}"##,
+            ),
+            // A11: nested object deeper
+            t(
+                "A11 nested",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":"{\"a\":{\"m\":\"x\",\"s\":\"y\"}}"}},"#":"a11"}"##,
+            ),
+            // A12: `_` present, `>` empty object, but child named "" (empty key)
+            t(
+                "A12 empty-key",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"":1}},"":"x"}},"#":"a12"}"##,
+            ),
+            // A13: uppercase/tilde confusion -> "~ABC.DEF" soul
+            t(
+                "A13 uppercase",
+                r##"{"put":{"~ABC.DEF":{"_":{"#":"~ABC.DEF",">":{"k":1}},"k":"{}"}},"#":"a13"}"##,
+            ),
+            // A14: null value
+            t(
+                "A14 null",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":null}},"#":"a14"}"##,
+            ),
+            // A15: bool value
+            t(
+                "A15 bool",
+                r##"{"put":{"~abc.def":{"_":{"#":"~abc.def",">":{"k":1}},"k":true}},"#":"a15"}"##,
+            ),
         ];
 
-        for (it_is_err, s) in &out { eprintln!("{}{}", if *it_is_err {"REJECTED "} else {"*** ACCEPTED *** "}, s); }
         for (it_is_err, s) in &out {
-            assert!(*it_is_err, "adversarial shape reached the signed graph: {s}");
+            eprintln!(
+                "{}{}",
+                if *it_is_err {
+                    "REJECTED "
+                } else {
+                    "*** ACCEPTED *** "
+                },
+                s
+            );
+        }
+        for (it_is_err, s) in &out {
+            assert!(
+                *it_is_err,
+                "adversarial shape reached the signed graph: {s}"
+            );
         }
     }
 
@@ -3617,7 +3669,8 @@ mod tests {
         assert!(
             res.is_ok(),
             "fractional states agreed before the fix and must keep agreeing\n err: {:?}\n frame: {}",
-            res.err(), msg
+            res.err(),
+            msg
         );
     }
 
@@ -3667,8 +3720,7 @@ mod tests {
         let soul = format!("~{}", pair.pub_key);
         let payload = json!("HELLO");
         // Sign over a numeric state, then deliver a STRING in its place.
-        let preimage =
-            crate::sea::located_preimage(&soul, "k", &payload, 1_764_331_200_000.0);
+        let preimage = crate::sea::located_preimage(&soul, "k", &payload, 1_764_331_200_000.0);
         let sig = crate::sea::sign::sign_bytes(preimage.as_bytes(), &pair)
             .await
             .unwrap();
@@ -3685,8 +3737,8 @@ mod tests {
             "}}, \"#\": \"f1-nonnum\"}",
         ]
         .concat();
-        let err = Message::try_from(&msg, Addr::noop(), false)
-            .expect_err("a string `>` must be refused");
+        let err =
+            Message::try_from(&msg, Addr::noop(), false).expect_err("a string `>` must be refused");
         assert!(
             err.contains("non-numeric"),
             "the refusal must NAME the cause; got: {err}"
@@ -3767,5 +3819,4 @@ mod tests {
         Message::try_from(msg, Addr::noop(), true)
             .expect("a public-space write with no metadata must still be accepted");
     }
-
 }

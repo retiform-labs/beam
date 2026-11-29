@@ -245,7 +245,10 @@ mod tests {
     #[test]
     fn lex_empty_star_matches_nothing() {
         let l = lex(json!({"*": ""}));
-        assert!(!lex_match("", &l), "empty star must not match the empty string");
+        assert!(
+            !lex_match("", &l),
+            "empty star must not match the empty string"
+        );
         assert!(
             !lex_match("anything", &l),
             "empty star must not match everything either"
@@ -261,7 +264,10 @@ mod tests {
             exact: Some(String::new()),
             ..Lex::default()
         };
-        assert!(!lex_match("", &real), "'=' present as '' must match nothing");
+        assert!(
+            !lex_match("", &real),
+            "'=' present as '' must match nothing"
+        );
         assert!(!lex_match("x", &real));
     }
 
@@ -298,7 +304,10 @@ mod tests {
     fn lex_no_question_wildcard() {
         let l = lex(json!({"*": "a?c"}));
         assert!(!lex_match("abc", &l), "'?' is literal, not a char wildcard");
-        assert!(lex_match("a?cdef", &l), "the literal 'a?c' is a valid prefix");
+        assert!(
+            lex_match("a?cdef", &l),
+            "the literal 'a?c' is a valid prefix"
+        );
         assert!(
             !lex_match("a/b", &lex(json!({"*": "A/"}))),
             "matching is case sensitive"

@@ -286,8 +286,8 @@ pub async fn verify_async(signed_data: &Value, pub_key: &str) -> Result<Value, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sea::{generate_pair, sign, KeyPair};
-    use p256::ecdsa::{signature::Signer, SigningKey};
+    use crate::sea::{KeyPair, generate_pair, sign};
+    use p256::ecdsa::{SigningKey, signature::Signer};
     use serde_json::json;
 
     /// Independently sign arbitrary literal text the way Gun.js does, so the
@@ -530,7 +530,14 @@ mod tests {
         assert!(verify_sync_raw(text, "!!!not base64!!!", &pair.pub_key).is_err());
         assert!(verify_sync_raw(text, "c2hvcnQ", &pair.pub_key).is_err());
         // 64 zero bytes: well-formed length, invalid r||s.
-        assert!(verify_sync_raw(text, &BASE64_URL_SAFE_NO_PAD.encode([0u8; 64]), &pair.pub_key).is_err());
+        assert!(
+            verify_sync_raw(
+                text,
+                &BASE64_URL_SAFE_NO_PAD.encode([0u8; 64]),
+                &pair.pub_key
+            )
+            .is_err()
+        );
     }
 
     /// Adversarial 8c — absent `m` / `s` on the parsed-envelope entry point.
@@ -559,13 +566,10 @@ mod tests {
     async fn sea_sign_matches_gun_double_hash() {
         let authority = generate_pair().await.unwrap();
         let policies = json!({"w": "skills/", "r": ".*"});
-        let cert = crate::sea::certify::certify(
-            &authority,
-            &["certificant".to_string()],
-            Some(&policies),
-        )
-        .await
-        .unwrap();
+        let cert =
+            crate::sea::certify::certify(&authority, &["certificant".to_string()], Some(&policies))
+                .await
+                .unwrap();
 
         let m_text = cert["m"].as_str().expect("certify m is a string");
         let s_b64 = cert["s"].as_str().unwrap();
@@ -586,9 +590,7 @@ mod tests {
 
         // The single-hash variant must be rejected, proving the two regimes are
         // distinguishable and only one is accepted.
-        let priv_bytes = BASE64_URL_SAFE_NO_PAD
-            .decode(&authority.priv_key)
-            .unwrap();
+        let priv_bytes = BASE64_URL_SAFE_NO_PAD.decode(&authority.priv_key).unwrap();
         let priv_array: [u8; 32] = priv_bytes.try_into().unwrap();
         let signing_key = SigningKey::from_bytes(&priv_array.into()).unwrap();
         let single: Signature = signing_key.sign(m_text.as_bytes());
@@ -601,8 +603,10 @@ mod tests {
     /// (`message.rs` -> `valid_user_signed_data`). It contains `+`, `/` and `==`
     /// — the three things `BASE64_URL_SAFE_NO_PAD` rejects — so it is the
     /// single best proof that the decoder accepts a genuine Gun signature.
-    const REAL_GUN_SIG: &str = "JW+tFHHVBaY+zm/uzUoGVlogvXXQIA3vFNT0f0uX6tnnPGrRevDWzEmnVYy+ChxS6AJi5THiPyOc2HorIIM5wg==";
-    const REAL_GUN_PUB: &str = "BjxYTmcODm__M52FmMX_grHcafW0WiHpJUtVRCgEsZY._QiIs4tK22hebiZjGovtp3cHo1pAfYxoRODS_jyudA8";
+    const REAL_GUN_SIG: &str =
+        "JW+tFHHVBaY+zm/uzUoGVlogvXXQIA3vFNT0f0uX6tnnPGrRevDWzEmnVYy+ChxS6AJi5THiPyOc2HorIIM5wg==";
+    const REAL_GUN_PUB: &str =
+        "BjxYTmcODm__M52FmMX_grHcafW0WiHpJUtVRCgEsZY._QiIs4tK22hebiZjGovtp3cHo1pAfYxoRODS_jyudA8";
 
     /// Regression 10a — the REAL Gun signature string decodes under our
     /// decoder. This is the B5 defect named: before the fix,
@@ -709,7 +713,11 @@ mod tests {
             "signature must NOT contain url-safe characters, got {}",
             s
         );
-        assert_eq!(s.len(), 88, "64 bytes padded to a multiple of 4 is 88 chars");
+        assert_eq!(
+            s.len(),
+            88,
+            "64 bytes padded to a multiple of 4 is 88 chars"
+        );
         assert!(s.ends_with("=="), "64 bytes always pads with ==, got {}", s);
 
         assert_eq!(
@@ -717,5 +725,4 @@ mod tests {
             json!({"hello": "world"})
         );
     }
-
 }

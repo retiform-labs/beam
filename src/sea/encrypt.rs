@@ -28,8 +28,8 @@
 use super::b64::{decode_lenient, push_latin1_as_utf8};
 use super::{KeyPair, SeaError};
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::aes::cipher::consts::{U12, U15};
 use aes_gcm::aes::Aes256;
+use aes_gcm::aes::cipher::consts::{U12, U15};
 use aes_gcm::{Aes256Gcm, AesGcm};
 use base64::prelude::*;
 use rand::RngCore;
@@ -43,11 +43,7 @@ use sha2::{Digest, Sha256};
 /// nonce of any other length to `Nonce::from_slice` would panic inside
 /// `generic_array` — a peer-supplied 15-byte IV would take the process down.
 /// The generic form is used for the non-12 case.
-pub(crate) fn aes_gcm_encrypt(
-    key: &[u8],
-    nonce: &[u8],
-    msg: &[u8],
-) -> Result<Vec<u8>, SeaError> {
+pub(crate) fn aes_gcm_encrypt(key: &[u8], nonce: &[u8], msg: &[u8]) -> Result<Vec<u8>, SeaError> {
     match nonce.len() {
         12 => Aes256Gcm::new_from_slice(key)
             .map_err(|e| SeaError::Encryption(format!("failed to create cipher: {}", e)))?
@@ -76,11 +72,15 @@ pub(crate) fn aes_gcm_decrypt(
         12 => Aes256Gcm::new_from_slice(key)
             .map_err(|e| SeaError::Decryption(format!("failed to create cipher: {}", e)))?
             .decrypt(aes_gcm::Nonce::<U12>::from_slice(nonce), ciphertext)
-            .map_err(|_| SeaError::Decryption("decryption failed — tampered or wrong key".to_string())),
+            .map_err(|_| {
+                SeaError::Decryption("decryption failed — tampered or wrong key".to_string())
+            }),
         15 => AesGcm::<Aes256, U15>::new_from_slice(key)
             .map_err(|e| SeaError::Decryption(format!("failed to create cipher: {}", e)))?
             .decrypt(aes_gcm::Nonce::<U15>::from_slice(nonce), ciphertext)
-            .map_err(|_| SeaError::Decryption("decryption failed — tampered or wrong key".to_string())),
+            .map_err(|_| {
+                SeaError::Decryption("decryption failed — tampered or wrong key".to_string())
+            }),
         n => Err(SeaError::Decryption(format!(
             "unsupported AES-GCM nonce length: {} (expected 12 or 15)",
             n
@@ -288,7 +288,8 @@ mod tests {
         for field in ["ct", "iv", "s"] {
             let v = encrypted[field].as_str().expect("field is a string");
             assert!(
-                v.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='),
+                v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='),
                 "{} = {:?} is not standard base64 (contains a URL-safe character)",
                 field,
                 v
@@ -296,12 +297,14 @@ mod tests {
             assert!(!v.contains('-'), "{} contains '-' (URL-safe)", field);
             assert!(!v.contains('_'), "{} contains '_' (URL-safe)", field);
             // Decodes under the strict standard engine, padding included.
-            BASE64_STANDARD
-                .decode(v)
-                .unwrap_or_else(|e| panic!("{} = {:?} fails strict standard decode: {}", field, v, e));
+            BASE64_STANDARD.decode(v).unwrap_or_else(|e| {
+                panic!("{} = {:?} fails strict standard decode: {}", field, v, e)
+            });
         }
         // Salt is the documented 9 bytes.
-        let s = BASE64_STANDARD.decode(encrypted["s"].as_str().unwrap()).unwrap();
+        let s = BASE64_STANDARD
+            .decode(encrypted["s"].as_str().unwrap())
+            .unwrap();
         assert_eq!(s.len(), 9, "salt must be 9 bytes");
     }
 
@@ -369,9 +372,9 @@ mod tests {
         assert_eq!(
             gun,
             vec![
-                0x85, 0x94, 0x12, 0xbd, 0xd0, 0xe2, 0x94, 0xad, 0x8f, 0xe2, 0xa5, 0x98,
-                0x7f, 0x91, 0x88, 0xe4, 0x59, 0x7c, 0xfd, 0x18, 0xb5, 0x88, 0x04, 0x21,
-                0xca, 0x02, 0x18, 0x25, 0x9d, 0x70, 0x01, 0x03,
+                0x85, 0x94, 0x12, 0xbd, 0xd0, 0xe2, 0x94, 0xad, 0x8f, 0xe2, 0xa5, 0x98, 0x7f, 0x91,
+                0x88, 0xe4, 0x59, 0x7c, 0xfd, 0x18, 0xb5, 0x88, 0x04, 0x21, 0xca, 0x02, 0x18, 0x25,
+                0x9d, 0x70, 0x01, 0x03,
             ],
             "gun-correct KDF no longer matches the measured vector"
         );
@@ -379,13 +382,16 @@ mod tests {
         assert_eq!(
             legacy,
             vec![
-                0x8a, 0x32, 0xb1, 0x71, 0x71, 0x67, 0x3e, 0x55, 0x6e, 0x50, 0x87, 0x60,
-                0x34, 0x8d, 0x1a, 0x37, 0x87, 0xcf, 0x36, 0xe1, 0xff, 0x0a, 0xbe, 0xf7,
-                0xf8, 0x7a, 0x52, 0x58, 0xf2, 0x33, 0x5c, 0x19,
+                0x8a, 0x32, 0xb1, 0x71, 0x71, 0x67, 0x3e, 0x55, 0x6e, 0x50, 0x87, 0x60, 0x34, 0x8d,
+                0x1a, 0x37, 0x87, 0xcf, 0x36, 0xe1, 0xff, 0x0a, 0xbe, 0xf7, 0xf8, 0x7a, 0x52, 0x58,
+                0xf2, 0x33, 0x5c, 0x19,
             ],
             "LEGACY KDF drifts from the measured vector — old ciphertext would stop opening"
         );
-        assert_ne!(gun, legacy, "fixture is inert: both KDFs agree on this input");
+        assert_ne!(
+            gun, legacy,
+            "fixture is inert: both KDFs agree on this input"
+        );
     }
 
     #[test]

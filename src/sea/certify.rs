@@ -18,8 +18,8 @@
 //!
 //! Signed format: {m: payload_json, s: signature_b64}
 
-use super::{KeyPair, SeaError};
 use super::policy::{Policy, policy_allows};
+use super::{KeyPair, SeaError};
 use serde_json::Value as JsonValue;
 
 /// Render the `c` claim in the exact wire form gun.js emits.
@@ -49,11 +49,7 @@ fn certificants_json(certificants: &[String]) -> JsonValue {
     match certificants {
         [] => JsonValue::Array(Vec::new()),
         [only] => JsonValue::String(only.clone()),
-        many => JsonValue::Array(
-            many.iter()
-                .map(|s| JsonValue::String(s.clone()))
-                .collect(),
-        ),
+        many => JsonValue::Array(many.iter().map(|s| JsonValue::String(s.clone())).collect()),
     }
 }
 
@@ -422,8 +418,8 @@ mod wb_divergence {
             std::slice::from_ref(&subject.pub_key),
             Some(&policies),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
 
         let envelope = signed.as_object().expect("signed envelope is an object");
         let m: serde_json::Value =
@@ -839,11 +835,7 @@ mod tests {
     /// `cert_multi_certificant_gun_denies_all` for gun's actual behaviour.
     #[test]
     fn cert_multi_certificant_allowed() {
-        let payload = cert_json(
-            json!(["alice", "bob"]),
-            None,
-            Some(json!({"*": "shared/"})),
-        );
+        let payload = cert_json(json!(["alice", "bob"]), None, Some(json!({"*": "shared/"})));
         let cert = parse_certificate(&payload).unwrap();
 
         assert_eq!(
@@ -913,7 +905,10 @@ mod tests {
             !substring.certifies("stranger"),
             "'abc*def' must NOT certify a stranger — only exact '*' is a wildcard"
         );
-        assert!(substring.certifies("abc*def"), "the exact string still matches");
+        assert!(
+            substring.certifies("abc*def"),
+            "the exact string still matches"
+        );
 
         let wildcard = Certificants::One("*".into());
         assert!(wildcard.certifies("anyone"), "exact '*' certifies everyone");
@@ -970,8 +965,8 @@ mod tests {
         );
 
         // The SAME certificate passes check_cert with an old put state.
-        let cert = parse_certificate(&json!({"c": "alice", "e": 1000.0, "w": {"*": "shared/"}}))
-            .unwrap();
+        let cert =
+            parse_certificate(&json!({"c": "alice", "e": 1000.0, "w": {"*": "shared/"}})).unwrap();
         assert_eq!(
             check_cert(&cert, "alice", "shared", "thing", 500.0),
             Ok(()),
@@ -983,8 +978,8 @@ mod tests {
 
     #[test]
     fn cert_not_certificated() {
-        let cert = parse_certificate(&cert_json(json!("alice"), None, Some(json!("shared/"))))
-            .unwrap();
+        let cert =
+            parse_certificate(&cert_json(json!("alice"), None, Some(json!("shared/")))).unwrap();
         assert_eq!(
             check_cert(&cert, "mallory", "shared", "thing", 0.0),
             Err(CertError::NotCertificated)
@@ -993,8 +988,8 @@ mod tests {
 
     #[test]
     fn cert_no_matching_policy() {
-        let cert = parse_certificate(&cert_json(json!("alice"), None, Some(json!("other/"))))
-            .unwrap();
+        let cert =
+            parse_certificate(&cert_json(json!("alice"), None, Some(json!("other/")))).unwrap();
         assert_eq!(
             check_cert(&cert, "alice", "shared", "thing", 0.0),
             Err(CertError::NoMatchingPolicy)
@@ -1079,7 +1074,8 @@ mod tests {
         let payload = verify_certificate(&cert, &authority.pub_key).unwrap();
 
         assert_eq!(
-            payload["c"], json!(alice.pub_key),
+            payload["c"],
+            json!(alice.pub_key),
             "a single certificant must be a bare STRING, not a 1-element array \
              -- gun cannot verify the array form"
         );
@@ -1322,5 +1318,4 @@ mod tests {
         assert!(!keys.iter().any(|k| k.as_str() == "+"), "`+` is NOT signed");
         assert!(!keys.iter().any(|k| k.as_str() == "*"), "`*` is NOT signed");
     }
-
 }

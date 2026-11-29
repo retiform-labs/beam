@@ -36,7 +36,7 @@
 use crate::ack::{AckPolicy, ReplicationStatus};
 use crate::actor::{Actor, ActorContext, Addr};
 use crate::adapters::MemoryStorage;
-use crate::message::{soul_space, BatchPut, Flush, Get, Message, Put, SoulSpace};
+use crate::message::{BatchPut, Flush, Get, Message, Put, SoulSpace, soul_space};
 use crate::metrics::Metrics;
 use crate::router::Router;
 use crate::sentinel::QUORUM_MET;
@@ -1751,8 +1751,7 @@ mod tests {
         // which is NOT the byte string either gun or (post-F1) BEAM's gate
         // hashes -- so this assertion would fail against a correct signature,
         // i.e. the test would accuse the code.
-        let located_text =
-            crate::sea::located_preimage(&root_soul, "k", &env[":"], state);
+        let located_text = crate::sea::located_preimage(&root_soul, "k", &env[":"], state);
         let sig = env["~"].as_str().expect("~ must be a string");
         crate::sea::verify_sync_raw(&located_text, sig, &pair.pub_key)
             .expect("envelope must verify against the exact emitted location and state");
@@ -1869,7 +1868,12 @@ mod tests {
             .expect("public souls are not an error");
 
         assert_eq!(
-            nodes.get("public/soul").unwrap().get("plain").unwrap().value,
+            nodes
+                .get("public/soul")
+                .unwrap()
+                .get("plain")
+                .unwrap()
+                .value,
             Value::Text("hello".into()),
             "public writes must not be wrapped in an envelope"
         );

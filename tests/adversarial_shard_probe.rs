@@ -63,7 +63,7 @@
 use beam::actor::Addr;
 use beam::message::Message;
 use beam::sea;
-use serde_json::{json, Map, Value as J};
+use serde_json::{Map, Value as J, json};
 
 fn try_msg(raw: &str, allow_public_space: bool) -> Result<Vec<Message>, String> {
     Message::try_from(raw, Addr::noop(), allow_public_space).map_err(|e| e.to_string())
@@ -180,7 +180,10 @@ async fn c1a_old_format_state_mutation() {
     let raw = frame(&soul, &soul, vec![("k", json!(9.0e15))], vec![("k", child)]);
     println!("\n== C1a old-format state mutation ==");
     let v = show("c1a", &raw, false);
-    assert!(v.starts_with("REJECTED"), "old-format state mutation ACCEPTED: {v}");
+    assert!(
+        v.starts_with("REJECTED"),
+        "old-format state mutation ACCEPTED: {v}"
+    );
 }
 
 #[tokio::test]
@@ -204,9 +207,19 @@ async fn c1b_new_format_state_and_key_transplant() {
     let data = json!({ "hello": "world" });
     let env = new_child(&a, &data).await;
     println!("\n== C1b new-format is refused in signed space (post-fix) ==");
-    let legit = frame(&soul, &soul, vec![("k", json!(1000.0))], vec![("k", env.clone())]);
+    let legit = frame(
+        &soul,
+        &soul,
+        vec![("k", json!(1000.0))],
+        vec![("k", env.clone())],
+    );
     let lv = show("c1b legit", &legit, false);
-    let evil = frame(&soul, &soul, vec![("victimkey", json!(9.0e15))], vec![("victimkey", env)]);
+    let evil = frame(
+        &soul,
+        &soul,
+        vec![("victimkey", json!(9.0e15))],
+        vec![("victimkey", env)],
+    );
     let ev = show("c1b transplant", &evil, false);
     // The fix's whole point: an unbound signature is refused REGARDLESS of the
     // location it claims, so the legit case cannot be "more allowed" than the
@@ -247,7 +260,12 @@ async fn c3_meta_hash_points_elsewhere() {
     let data = json!({ "hello": "world" });
     let child = old_child(&a, &soul, "k", &data, 1000.0).await;
     // Signature is over the real soul; `_['#']` lies.
-    let raw = frame(&soul, "~attacker.soul", vec![("k", json!(1000.0))], vec![("k", child)]);
+    let raw = frame(
+        &soul,
+        "~attacker.soul",
+        vec![("k", json!(1000.0))],
+        vec![("k", child)],
+    );
     println!("\n== C3 `_['#']` mismatch ==");
     let v = show("c3", &raw, false);
     println!("  (verify_sig never reads `_['#']`; gun reads n._['#'] in opt.unpack)");
@@ -303,7 +321,9 @@ async fn c4_non_numeric_states() {
         // rendered at all, so a REJECTED here is the fail-closed type guard and
         // not a signature mismatch.
         let preimage = sea::located_preimage(&soul, "k", &data, 1000.0);
-        let sig = sea::sign::sign_bytes(preimage.as_bytes(), &a).await.unwrap();
+        let sig = sea::sign::sign_bytes(preimage.as_bytes(), &a)
+            .await
+            .unwrap();
         let child = J::String(json!({ "~": sig, ":": data }).to_string());
         let raw = frame(&soul, &soul, vec![("k", st.clone())], vec![("k", child)]);
         let v = show(&format!("c4 >={label}"), &raw, false);
@@ -367,13 +387,21 @@ fn c4b_integral_state_preimage_is_pinned_as_a_literal() {
 async fn c5_degenerate_souls() {
     println!("\n== C5 degenerate souls ==");
     for soul in ["~", "~@", "~@"] {
-        let raw = frame(soul, soul, vec![("k", json!(1000.0))],
-                        vec![("k", J::String("plain-unsigned".into()))]);
+        let raw = frame(
+            soul,
+            soul,
+            vec![("k", json!(1000.0))],
+            vec![("k", J::String("plain-unsigned".into()))],
+        );
         show(&format!("c5 soul={soul:?}"), &raw, false);
     }
     // `~@` with an EMPTY child key.
-    let raw = frame("~@", "~@", vec![("", json!(1000.0))],
-                    vec![("", J::String("plain-unsigned".into()))]);
+    let raw = frame(
+        "~@",
+        "~@",
+        vec![("", json!(1000.0))],
+        vec![("", J::String("plain-unsigned".into()))],
+    );
     show("c5 ~@ empty child key", &raw, false);
 }
 
@@ -386,11 +414,19 @@ async fn c5_degenerate_souls() {
 #[tokio::test]
 async fn c6_hash_soul() {
     println!("\n== C6 hash soul vs public-space gate ==");
-    let hash = frame("#", "#", vec![("k", json!(1000.0))],
-                     vec![("k", J::String("plain-unsigned".into()))]);
+    let hash = frame(
+        "#",
+        "#",
+        vec![("k", json!(1000.0))],
+        vec![("k", J::String("plain-unsigned".into()))],
+    );
     let hv = show("c6 soul=#", &hash, false);
-    let ctl = frame("publicsoul", "publicsoul", vec![("k", json!(1000.0))],
-                    vec![("k", J::String("plain-unsigned".into()))]);
+    let ctl = frame(
+        "publicsoul",
+        "publicsoul",
+        vec![("k", json!(1000.0))],
+        vec![("k", J::String("plain-unsigned".into()))],
+    );
     let cv = show("c6 control publicsoul", &ctl, false);
     assert!(cv.starts_with("REJECTED"), "control broken: {cv}");
     println!("  VERDICT: soul='#' at allow_public_space=false => {hv}");
@@ -412,7 +448,10 @@ async fn c7_link_value_and_star_without_plus() {
     let link = json!({ "#": format!("~{}", a.pub_key) });
     let raw = frame(&soul, &soul, vec![("k", json!(1000.0))], vec![("k", link)]);
     let lv = show("c7a link value", &raw, false);
-    assert!(lv.starts_with("REJECTED"), "link value accepted in signed space: {lv}");
+    assert!(
+        lv.starts_with("REJECTED"),
+        "link value accepted in signed space: {lv}"
+    );
 
     let b = sea::generate_pair().await.unwrap();
     let env = json!({
@@ -420,7 +459,12 @@ async fn c7_link_value_and_star_without_plus() {
         "s": "AAAA",
         "*": b.pub_key
     });
-    let raw = frame(&soul, &soul, vec![("k", json!(1000.0))], vec![("k", J::String(env.to_string()))]);
+    let raw = frame(
+        &soul,
+        &soul,
+        vec![("k", json!(1000.0))],
+        vec![("k", J::String(env.to_string()))],
+    );
     let sv = show("c7b * without +", &raw, false);
     assert!(sv.starts_with("REJECTED"), "`*` without `+` accepted: {sv}");
 }
@@ -445,7 +489,12 @@ async fn c8_cert_signed_by_non_owner() {
         "+": { "m": cert["m"], "s": cert["s"] },
         "*": attacker.pub_key
     });
-    let raw = frame(&soul, &soul, vec![("k", json!(1000.0))], vec![("k", J::String(env.to_string()))]);
+    let raw = frame(
+        &soul,
+        &soul,
+        vec![("k", json!(1000.0))],
+        vec![("k", J::String(env.to_string()))],
+    );
     let v = show("c8", &raw, false);
     assert!(v.starts_with("REJECTED"), "cert by non-owner accepted: {v}");
 }
@@ -494,13 +543,21 @@ async fn c10_owner_signed_cert_blob_replanted_as_child_value() {
     // what a peer sees inside `+` on any delegated write.
     let cert_body = json!({ "c": "somecertificant.pubkey", "w": "*" });
     let cert = sea::sign(&cert_body, &owner).await.unwrap();
-    println!("  captured cert envelope: m={} s={}", cert["m"], &cert["s"].as_str().unwrap()[..16]);
+    println!(
+        "  captured cert envelope: m={} s={}",
+        cert["m"],
+        &cert["s"].as_str().unwrap()[..16]
+    );
 
     // Attacker re-plants those SAME bytes at an arbitrary key with a state
     // that wins last-write-wins forever. No private key required.
     let env = json!({ "m": cert["m"], "s": cert["s"] });
-    let raw = frame(&soul, &soul, vec![("attacker_planted", json!(9.0e15))],
-                    vec![("attacker_planted", J::String(env.to_string()))]);
+    let raw = frame(
+        &soul,
+        &soul,
+        vec![("attacker_planted", json!(9.0e15))],
+        vec![("attacker_planted", J::String(env.to_string()))],
+    );
     let v = show("c10", &raw, false);
     assert!(
         v.starts_with("REJECTED"),
@@ -527,8 +584,12 @@ async fn c11_hash_soul_partial() {
     // souls at BOTH `allow_public_space` settings. A non-hash-bearing key in
     // a content-addressed soul is exactly the "no preimage to check" shape.
     for soul in ["abc#def", "data#", "#abc"] {
-        let raw = frame(soul, soul, vec![("k", json!(1000.0))],
-                        vec![("k", J::String("plain-unsigned".into()))]);
+        let raw = frame(
+            soul,
+            soul,
+            vec![("k", json!(1000.0))],
+            vec![("k", J::String("plain-unsigned".into()))],
+        );
         let shown = show(&format!("c11 soul={soul:?} allow=true"), &raw, true);
         assert!(
             shown.starts_with("REJECTED"),
@@ -559,12 +620,20 @@ async fn c12_new_format_object_m_transplant() {
     let m_as_obj: J = serde_json::from_str(env["m"].as_str().unwrap()).unwrap();
     let env2 = json!({ "m": m_as_obj, "s": env["s"] });
 
-    let legit = frame(&soul, &soul, vec![("k", json!(1000.0))],
-                      vec![("k", J::String(env2.to_string()))]);
+    let legit = frame(
+        &soul,
+        &soul,
+        vec![("k", json!(1000.0))],
+        vec![("k", J::String(env2.to_string()))],
+    );
     let lv = show("c12 object-m legit", &legit, false);
 
-    let evil = frame(&soul, &soul, vec![("otherkey", json!(9.0e15))],
-                     vec![("otherkey", J::String(env2.to_string()))]);
+    let evil = frame(
+        &soul,
+        &soul,
+        vec![("otherkey", json!(9.0e15))],
+        vec![("otherkey", J::String(env2.to_string()))],
+    );
     let ev = show("c12 object-m transplant", &evil, false);
     println!("  legit={lv}");
     println!("  transplant={ev}");
@@ -581,16 +650,27 @@ async fn c13_soul_is_unbound_too() {
     println!("\n== C13 soul freedom (same owner, different soul) ==");
 
     // One owner-signed blob. In real life: a cert seen in `+`, or a grant blob.
-    let blob = sea::sign(&json!({ "grant": "secret-for-path-A" }), &owner).await.unwrap();
+    let blob = sea::sign(&json!({ "grant": "secret-for-path-A" }), &owner)
+        .await
+        .unwrap();
     let env = json!({ "m": blob["m"], "s": blob["s"] }).to_string();
 
     let soul_a = format!("~{}/grant/pathA/recipientX", owner.pub_key);
     let soul_b = format!("~{}/grant/pathB/recipientY", owner.pub_key);
-    let other  = format!("~{}", owner.pub_key);
+    let other = format!("~{}", owner.pub_key);
 
     let mut verdicts = Vec::new();
-    for (label, soul) in [("grant-pathA", &soul_a), ("grant-pathB", &soul_b), ("root", &other)] {
-        let raw = frame(soul, soul, vec![("k", json!(9.0e15))], vec![("k", J::String(env.clone()))]);
+    for (label, soul) in [
+        ("grant-pathA", &soul_a),
+        ("grant-pathB", &soul_b),
+        ("root", &other),
+    ] {
+        let raw = frame(
+            soul,
+            soul,
+            vec![("k", json!(9.0e15))],
+            vec![("k", J::String(env.clone()))],
+        );
         verdicts.push((label, show(&format!("c13 {label}"), &raw, false)));
     }
     // ⚠️ This test had NO ASSERTION when it was written — it printed and passed.
@@ -614,12 +694,22 @@ async fn c14_cross_owner_transplant_rejected() {
     let victim = sea::generate_pair().await.unwrap();
     println!("\n== C14 control: cross-owner transplant ==");
 
-    let blob = sea::sign(&json!({ "hello": "world" }), &owner).await.unwrap();
+    let blob = sea::sign(&json!({ "hello": "world" }), &owner)
+        .await
+        .unwrap();
     let env = json!({ "m": blob["m"], "s": blob["s"] }).to_string();
     let soul = format!("~{}", victim.pub_key); // different owner!
-    let raw = frame(&soul, &soul, vec![("k", json!(9.0e15))], vec![("k", J::String(env))]);
+    let raw = frame(
+        &soul,
+        &soul,
+        vec![("k", json!(9.0e15))],
+        vec![("k", J::String(env))],
+    );
     let v = show("c14", &raw, false);
-    assert!(v.starts_with("REJECTED"), "cross-owner transplant accepted: {v}");
+    assert!(
+        v.starts_with("REJECTED"),
+        "cross-owner transplant accepted: {v}"
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -853,9 +943,18 @@ async fn ambiguous_envelope_claiming_two_payloads_is_refused_at_ingest() {
     // this the test could pass because the frame was malformed for some
     // unrelated reason, and the splice would prove nothing.
     let envelope: serde_json::Value = serde_json::from_str(&blob).unwrap();
-    assert!(envelope.get(":").is_some(), "old-format envelope must carry `:`");
-    assert!(envelope.get("~").is_some(), "old-format envelope must carry `~`");
-    assert!(envelope.get("m").is_none(), "old-format envelope must NOT carry `m`");
+    assert!(
+        envelope.get(":").is_some(),
+        "old-format envelope must carry `:`"
+    );
+    assert!(
+        envelope.get("~").is_some(),
+        "old-format envelope must carry `~`"
+    );
+    assert!(
+        envelope.get("m").is_none(),
+        "old-format envelope must NOT carry `m`"
+    );
 
     // THE SPLICE: keep `:` and `~` byte-identical, add an `m` the signature
     // does not cover. `s` is deliberately omitted so the frame cannot take the
@@ -899,6 +998,10 @@ async fn ambiguous_envelope_claiming_two_payloads_is_refused_at_ingest() {
         },
         "#": "amb-ctl"
     });
-    Message::try_from(&serde_json::to_string(&control_frame).unwrap(), Addr::noop(), false)
-        .expect("CONTROL: the unsigned-`m` frame must be accepted, or the test proves nothing");
+    Message::try_from(
+        &serde_json::to_string(&control_frame).unwrap(),
+        Addr::noop(),
+        false,
+    )
+    .expect("CONTROL: the unsigned-`m` frame must be accepted, or the test proves nothing");
 }

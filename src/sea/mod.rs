@@ -2,13 +2,13 @@
 //! Based on Gun.js sea/ directory
 //! Provides encryption, authentication, and authorization capabilities
 
+pub(crate) mod b64;
 pub mod certify;
 pub mod decrypt;
-pub mod lex;
-pub mod policy;
-pub(crate) mod b64;
 pub mod encrypt;
+pub mod lex;
 pub mod pair;
+pub mod policy;
 pub mod secret;
 pub mod session;
 pub mod sign;
@@ -268,12 +268,12 @@ pub async fn verify_async(signed_data: &JsonValue, pub_key: &str) -> Result<Json
         .map_err(|e| SeaError::Crypto(format!("task join error: {}", e)))?
 }
 
+pub use certify::{CertError, Certificants, Certificate, check_cert, parse_certificate};
+pub use lex::{Lex, lex_match, match_exact};
+pub use policy::{Policy, path_of, policy_allows};
 /// Re-export synchronous secret derivation for use inside spawn_blocking closures
 pub use secret::secret_sync;
 pub use user::{accept_grant, verify_trust};
-pub use certify::{CertError, Certificate, Certificants, check_cert, parse_certificate};
-pub use lex::{Lex, lex_match, match_exact};
-pub use policy::{Policy, path_of, policy_allows};
 
 /// Compute proof-of-work or content hash
 pub async fn work(data: &[u8], salt: Option<&[u8]>, opts: WorkOptions) -> Result<String, SeaError> {
@@ -446,8 +446,7 @@ pub fn unwrap_envelope(text: &str) -> Result<JsonValue, SeaError> {
     // a payload — a silent read break with no error."
     if has_sig {
         return Err(SeaError::Crypto(
-            "envelope carries a signature but no payload field (neither `m` nor `:`)"
-                .into(),
+            "envelope carries a signature but no payload field (neither `m` nor `:`)".into(),
         ));
     }
 
@@ -620,8 +619,7 @@ mod tests {
     fn located_preimage_renders_integral_state_without_trailing_zero() {
         let got = located_preimage("~abc.def", "k", &json!("HELLO"), 1_764_331_200_000.0);
         assert_eq!(
-            got,
-            r##"{"#":"~abc.def",".":"k",":":"HELLO",">":1764331200000}"##,
+            got, r##"{"#":"~abc.def",".":"k",":":"HELLO",">":1764331200000}"##,
             "integral `>` must render as gun's `String(1764331200000)`, with NO `.0`"
         );
         assert!(
@@ -652,11 +650,13 @@ mod tests {
     #[test]
     fn located_preimage_matches_serde_for_the_javascript_spelling() {
         let state = 1_764_331_200_000.0_f64;
-        let expected = serde_json::to_string(&serde_json::from_str::<JsonValue>(&format!(
-            r##"{{"#":"~abc.def",".":"k",":":"HELLO",">":{}}}"##,
-            crate::message::Message::js_number_string(state)
-        ))
-        .expect("parse the JS-spelled preimage"))
+        let expected = serde_json::to_string(
+            &serde_json::from_str::<JsonValue>(&format!(
+                r##"{{"#":"~abc.def",".":"k",":":"HELLO",">":{}}}"##,
+                crate::message::Message::js_number_string(state)
+            ))
+            .expect("parse the JS-spelled preimage"),
+        )
         .expect("re-serialize");
         assert_eq!(
             located_preimage("~abc.def", "k", &json!("HELLO"), state),

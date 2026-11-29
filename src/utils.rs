@@ -239,7 +239,8 @@ struct StateClock {
 }
 
 /// Process-wide monotonic state clock - the Rust counterpart of Gun.js State().
-static STATE_CLOCK: parking_lot::Mutex<StateClock> = parking_lot::Mutex::new(StateClock { last: 0.0, n: 0 });
+static STATE_CLOCK: parking_lot::Mutex<StateClock> =
+    parking_lot::Mutex::new(StateClock { last: 0.0, n: 0 });
 
 /// Returns a strictly increasing Gun.js state (timestamp) in milliseconds.
 ///

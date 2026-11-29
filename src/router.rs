@@ -796,7 +796,7 @@ impl Router {
                 // Mirrors Gun.js's per-key `ham()` inside its `while` loop.
                 let effective_put: Put;
                 let put_ref: &Put = match self.ham_filter(put) {
-                      HamFilterResult::Stale => {
+                    HamFilterResult::Stale => {
                         self.metrics.record_dropped_ham();
                         debug!("ham: dropped stale put {}", put.id);
                         // A HAM drop is a legitimate verdict, but it must still
@@ -1335,7 +1335,12 @@ impl Router {
         let mut nodes: BTreeMap<String, Children> = BTreeMap::default();
         nodes.insert(crate::sentinel::ACK.to_string(), ack_children);
         let ack = Put::new(nodes, Some(put.id.clone()), put.from.clone());
-        try_send_or_log(&put.from, Message::Put(ack), &self.metrics, "router:ham-stale-ack");
+        try_send_or_log(
+            &put.from,
+            Message::Put(ack),
+            &self.metrics,
+            "router:ham-stale-ack",
+        );
     }
 
     /// HAM (Hypothetical Amnesia Machine) stale-data pre-filter.
@@ -1836,7 +1841,6 @@ mod tests {
         );
     }
 
-
     // ========================================================================
     // Falsifiers for the HAM stale-put defect (2026-11-18)
     // ========================================================================
@@ -1898,7 +1902,10 @@ mod tests {
         let mut children: Children = BTreeMap::default();
         children.insert(
             "key1".to_string(),
-            NodeData { value: Value::Null, updated_at: 100.0 },
+            NodeData {
+                value: Value::Null,
+                updated_at: 100.0,
+            },
         );
         let mut nodes = BTreeMap::default();
         nodes.insert("soul1".to_string(), children);
@@ -1929,11 +1936,20 @@ mod tests {
             HamFilterResult::New
         ));
         let mut c: Children = BTreeMap::default();
-        c.insert("k".to_string(), NodeData { value: Value::Null, updated_at: 200.0 });
+        c.insert(
+            "k".to_string(),
+            NodeData {
+                value: Value::Null,
+                updated_at: 200.0,
+            },
+        );
         let mut n = BTreeMap::default();
         n.insert("s".to_string(), c);
         assert!(
-            matches!(r.ham_filter(&Put::new(n, None, Addr::noop())), HamFilterResult::New),
+            matches!(
+                r.ham_filter(&Put::new(n, None, Addr::noop())),
+                HamFilterResult::New
+            ),
             "null (110) must beat a quoted string (34) at equal state"
         );
 
@@ -1942,11 +1958,20 @@ mod tests {
         let metrics2 = Arc::new(Metrics::new());
         let mut r2 = Router::new(vec![], vec![], metrics2);
         let mut c2: Children = BTreeMap::default();
-        c2.insert("k".to_string(), NodeData { value: Value::Null, updated_at: 300.0 });
+        c2.insert(
+            "k".to_string(),
+            NodeData {
+                value: Value::Null,
+                updated_at: 300.0,
+            },
+        );
         let mut n2 = BTreeMap::default();
         n2.insert("s".to_string(), c2);
         assert!(
-            matches!(r2.ham_filter(&Put::new(n2, None, Addr::noop())), HamFilterResult::New),
+            matches!(
+                r2.ham_filter(&Put::new(n2, None, Addr::noop())),
+                HamFilterResult::New
+            ),
             "null must land first so it becomes the incumbent"
         );
         // Now offer a Link at the same state -- a Link serializes as {"#":...},
@@ -1954,12 +1979,18 @@ mod tests {
         let mut c3: Children = BTreeMap::default();
         c3.insert(
             "k".to_string(),
-            NodeData { value: Value::Link("target".to_string()), updated_at: 300.0 },
+            NodeData {
+                value: Value::Link("target".to_string()),
+                updated_at: 300.0,
+            },
         );
         let mut n3 = BTreeMap::default();
         n3.insert("s".to_string(), c3);
         assert!(
-            matches!(r2.ham_filter(&Put::new(n3, None, Addr::noop())), HamFilterResult::New),
+            matches!(
+                r2.ham_filter(&Put::new(n3, None, Addr::noop())),
+                HamFilterResult::New
+            ),
             "an object payload (123) must beat the null incumbent (110) at equal state"
         );
     }
@@ -2387,7 +2418,10 @@ mod tests {
         let mut c1: Children = BTreeMap::default();
         c1.insert(
             "k".to_string(),
-            NodeData { value: Value::Text("v2".to_string()), updated_at: 500.0 },
+            NodeData {
+                value: Value::Text("v2".to_string()),
+                updated_at: 500.0,
+            },
         );
         let mut n1 = BTreeMap::default();
         n1.insert("soul".to_string(), c1);
@@ -2402,7 +2436,10 @@ mod tests {
         let mut c2: Children = BTreeMap::default();
         c2.insert(
             "k".to_string(),
-            NodeData { value: Value::Text("v1".to_string()), updated_at: 100.0 },
+            NodeData {
+                value: Value::Text("v1".to_string()),
+                updated_at: 100.0,
+            },
         );
         let mut n2 = BTreeMap::default();
         n2.insert("soul".to_string(), c2);
@@ -2445,5 +2482,4 @@ mod tests {
             stale_id
         );
     }
-
 }
