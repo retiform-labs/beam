@@ -536,3 +536,113 @@ async fn c14_cross_owner_transplant_rejected() {
     let v = show("c14", &raw, false);
     assert!(v.starts_with("REJECTED"), "cross-owner transplant accepted: {v}");
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// R1 — SIGNED-SPACE RELAY: does a legitimately-signed value survive the gate?
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// WHY THIS EXISTS (opened 2026-11-28, the `db9f6c3` follow-up):
+//
+// `db9f6c3` closed the fifth bypass by REFUSING any `{m,s}` value in signed
+// space, because that envelope's signature binds the payload only — not the
+// soul, key or state it is written at. That refusal is correct as an ACL.
+//
+// But `sea::sign_value` produces EXACTLY `{m,s}`, and `grant()`/`secret()`
+// write their results into `~<pub>/…` souls, which classify as
+// `SoulSpace::Signed`. `Message::try_from` is the INBOUND gate on all four
+// transport adapters. ⇒ IF a BEAM peer relays a signed user-space value to
+// another BEAM peer, the receiver's gate may now refuse it.
+//
+// This test measures that. It is deliberately written to FAIL LOUDLY if the
+// value is refused, because a silent refusal is the dangerous outcome: the
+// writer's `put` still succeeds locally (`let _ = …put(signed)` discards the
+// error), so the data vanishes from every peer with no error anywhere.
+//
+// ⚠️ THE OUTCOME DECIDES THE NEXT TASK, so the assertion states the QUESTION
+// rather than assuming the answer. See `docs/plans/2026-11-28-signed-value-
+// location-binding.md` T0.
+//
+// GUN'S POSITION (measured, not read): a Gun peer REFUSES an object-`m` `{m,s}`
+// blob outright, so this value never interops with Gun either way. BEAM↔BEAM
+// relay is the property under test here.
+
+/// A `sign_value`-shaped blob (the exact production wire form) written into a
+/// signed-space soul, re-entering through the inbound gate.
+///
+/// The value is produced by the REAL `sea::sign` + `serde_json::to_string`
+/// path, not hand-written, so the fixture cannot drift from production.
+#[tokio::test]
+async fn defect_signed_value_is_refused_in_signed_space() {
+    let owner = sea::generate_pair().await.unwrap();
+
+    // ── The payload `grant()` actually seals: an encrypt() result, an OBJECT.
+    let payload = json!({ "ct": "BEAM-CIPHERTEXT", "iv": "nonce", "s": "salt" });
+
+    // ── The production value: sign_value == sign() + to_string().
+    let signed = sea::sign_value(&payload, &owner).await.unwrap();
+    let blob = match signed {
+        beam::Value::Text(t) => t,
+        other => panic!("sign_value must produce Value::Text, got {other:?}"),
+    };
+
+    let parsed: serde_json::Value = serde_json::from_str(&blob).unwrap();
+    assert!(parsed.get("m").is_some(), "sign_value must emit m");
+    assert!(parsed.get("s").is_some(), "sign_value must emit s");
+    assert!(
+        parsed["m"].as_str().unwrap().starts_with('{'),
+        "m must be JSON text of an object — the interop defect this arc closes"
+    );
+
+    // Emitted shape, per the serializer (`to_writer` :274 skips a soul whose
+    // only child is "_", so a leaf value rides its PARENT soul under the last
+    // path segment). See the module note above the fixture block.
+    let state = 1_700_000_000_000.0_f64;
+    let parent_soul = format!("~{}/grant/docs__shared", owner.pub_key);
+    let child_key = "recipient";
+    let root_soul = format!("~{}", owner.pub_key);
+    let frame = json!({
+        "put": {
+            parent_soul.clone(): {
+                "_": { "#": parent_soul, ">": { child_key: state } },
+                child_key: blob,
+            },
+            root_soul.clone(): {
+                "_": { "#": root_soul, ">": { "grant": state } },
+                "grant": { "#": parent_soul },
+            },
+        },
+        "#": "r1-msg"
+    });
+    let wire = serde_json::to_string(&frame).unwrap();
+
+    let result = Message::try_from(&wire, Addr::noop(), false);
+
+    // ⚠️ DEFECT REGISTER — this asserts the BROKEN behaviour on purpose.
+    //
+    // `db9f6c3` closed the fifth bypass by REFUSING `{m,s}` in signed space,
+    // because that envelope's signature binds the payload only. Correct as an
+    // ACL — but `sea::sign_value` PRODUCES `{m,s}`, and `grant()`/`secret()`
+    // write into `~<pub>/…` souls, which classify as `SoulSpace::Signed`.
+    // `Message::try_from` is the inbound gate on all four adapters. So a
+    // legitimately-signed BEAM value is now refused by any BEAM peer that
+    // receives it — BEAM↔BEAM relay of signed user-space writes is broken.
+    //
+    // It stayed invisible because the writer discards the error:
+    // `let _ = node.put(signed)` (`src/sea/user.rs:460` and siblings). Local
+    // writes succeed; the data never reaches a peer; nothing logs.
+    //
+    // MEASURED against the real emitted frame, not a hand-guessed one.
+    //
+    // WHEN THE FIX LANDS (old-format `{':','~'}` signed over `{#,.,:,>}`, i.e.
+    // location-bound), this test goes RED — that is the signal. Rename it to
+    // `pin_signed_value_survives_the_inbound_gate_in_signed_space` and invert
+    // the assertion in the SAME commit. Do not weaken it to green.
+    //
+    // See docs/plans/2026-11-28-signed-value-location-binding.md.
+    let err = result.expect_err(
+        "DEFECT EXPECTED: {m,s} in signed space should currently be REFUSED. \
+         If this now succeeds, the fix has landed — invert this test and rename \
+         it to pin_*, do not delete it.",
+    );
+    println!("DEFECT (current, to be fixed): {err:?}");
+}
