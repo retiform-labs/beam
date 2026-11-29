@@ -34,8 +34,8 @@
 
 use beam::actor::Addr;
 use beam::message::Message;
-use beam::types::Value;
 use beam::sea;
+use beam::types::Value;
 use serde_json::json;
 
 /// THE REGRESSION GUARD FOR R1 + R2, end to end.
@@ -116,7 +116,10 @@ async fn signed_put_frame_passes_the_inbound_gate() {
     };
     let mid_children = put.updated_nodes.get(&mid).expect("mid soul present");
     assert!(
-        matches!(mid_children.get("docs__shared").unwrap().value, Value::Text(_)),
+        matches!(
+            mid_children.get("docs__shared").unwrap().value,
+            Value::Text(_)
+        ),
         "leaf must survive as the envelope text"
     );
 }
@@ -172,9 +175,15 @@ async fn signed_link_from_another_location_is_refused() {
     let state = 1_700_000_000_000.0_f64;
 
     // The attacker signs a link for the victim's soul at key "alice".
-    let stolen = sea::sign_value_at(&json!({ "#": format!("{root}/alice") }), &attacker, &root, "alice", state)
-        .await
-        .unwrap();
+    let stolen = sea::sign_value_at(
+        &json!({ "#": format!("{root}/alice") }),
+        &attacker,
+        &root,
+        "alice",
+        state,
+    )
+    .await
+    .unwrap();
     let stolen_text = match stolen {
         Value::Text(t) => t,
         other => panic!("expected text, got {other:?}"),
@@ -336,7 +345,9 @@ async fn real_user_grant_frame_passes_the_inbound_gate() {
             continue;
         };
         for (_soul, node) in put {
-            let Some(node) = node.as_object() else { continue };
+            let Some(node) = node.as_object() else {
+                continue;
+            };
             for (key, value) in node {
                 if key == "_" {
                     continue;
@@ -369,7 +380,9 @@ async fn real_user_grant_frame_passes_the_inbound_gate() {
             continue;
         };
         for (soul, node) in put {
-            let Some(node) = node.as_object() else { continue };
+            let Some(node) = node.as_object() else {
+                continue;
+            };
             for (key, value) in node {
                 if key == "_" {
                     continue;

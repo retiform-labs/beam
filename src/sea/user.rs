@@ -508,7 +508,11 @@ impl User {
             .get(&path_key)
             .get(recipient_pubkey);
         grant_node
-            .put_signed_json(BeamValue::Text(enc_for_recipient.to_string()), &enc_for_recipient, pair)
+            .put_signed_json(
+                BeamValue::Text(enc_for_recipient.to_string()),
+                &enc_for_recipient,
+                pair,
+            )
             .await
             .map_err(|e| SeaError::Crypto(format!("grant put failed: {}", e)))?;
 
@@ -553,7 +557,11 @@ impl User {
             .get(&path_key)
             .get(&pair.pub_key);
         owner_grant_node
-            .put_signed_json(BeamValue::Text(enc_for_owner.to_string()), &enc_for_owner, pair)
+            .put_signed_json(
+                BeamValue::Text(enc_for_owner.to_string()),
+                &enc_for_owner,
+                pair,
+            )
             .await
             .map_err(|e| SeaError::Crypto(format!("owner grant put failed: {}", e)))?;
 

@@ -1210,10 +1210,11 @@ impl Node {
     /// # What it touches, and what it deliberately leaves alone
     ///
     /// * `SoulSpace::Signed(owner)` where `owner == pair.pub_key` — every child
-    ///   becomes `{":": payload, "~": sig}` over `{#: soul, .: key, :: payload,
-    ///   >: state}`. This covers BOTH the leaf value (which travels on its
-    ///   parent soul) and every ancestor link (which the reference
-    ///   implementation also signs rather than emitting bare).
+    ///   becomes an envelope with the payload at `:` and the signature at `~`,
+    ///   over the located object `{#: soul, .: key, :: payload, >: state}`.
+    ///   This covers BOTH the leaf value (which travels on its parent soul)
+    ///   and every ancestor link (which the reference implementation also
+    ///   signs rather than emitting bare).
     /// * `SoulSpace::Signed(owner)` where `owner != pair.pub_key` — **an
     ///   error**. The caller asked to sign a put that includes someone else's
     ///   graph. Silently skipping would emit a frame that graph's owner
@@ -1276,7 +1277,8 @@ impl Node {
                 // a string. `Value` is a five-variant leaf type, so the local
                 // store cannot hold an object — the override is how the two
                 // representations stay honest with each other.
-                let override_payload = leaf.filter(|(ls, lk, _)| *ls == soul.as_str() && *lk == key.as_str());
+                let override_payload =
+                    leaf.filter(|(ls, lk, _)| *ls == soul.as_str() && *lk == key.as_str());
                 let payload: serde_json::Value = match override_payload {
                     Some((_, _, p)) => (*p).clone(),
                     None => data.value.clone().into(),
