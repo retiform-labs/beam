@@ -488,6 +488,30 @@ persist the leaf's own record, as `put` does.
   `on()` — the subscription path, not `map()`. The value really was reachable
   through one and absent through the other, and only one of them was tested.
 
+#### Fixed — four dependency warnings in the published lockfile
+
+`cargo package` warns about yanked crates in `Cargo.lock`, and `Cargo.lock`
+ships inside the `.crate`. Four warnings were live in the publish set:
+
+| crate | was | now | advisory |
+|---|---|---|---|
+| `chacha20` | 0.10.1 | **0.10.2** | yanked |
+| `wnaf` | 0.14.0 | **0.14.1** | yanked |
+| `rustix` | 1.1.4 | **1.1.6** | RUSTSEC-2026-0486, unsound — xattr functions mark unwritten bytes as initialized on a zero-length buffer |
+| `pin-utils` | 0.1.0 | **0.1.1** | RUSTSEC-2026-0441, unmaintained |
+
+All four are patch bumps and every one was resolved by cargo as "latest Rust
+1.87 compatible", so the MSRV floor does not move. Three of the four are now
+clean. **`pin-utils` is not, and cannot be: RUSTSEC-2026-0441 is a
+whole-crate *unmaintained* advisory, so no version fixes it.** It reaches
+`beamdb` only through `stun` → `webrtc-util` → `nix`, which is behind the
+non-default `webrtc` feature, so no default build or default test run links it.
+Recorded as a known, scoped, accepted warning rather than silently carried.
+
+`wnaf` sits on the `p256` → `primeorder` ECDSA path and `rustix` was reachable
+from `fjall` → `tempfile` — the same paths this release's own advisories were
+on, which is why none of these were left as footnotes.
+
 #### Breaking
 
 - **Minimum supported Rust version raised from 1.85 to 1.87.** This is not a
