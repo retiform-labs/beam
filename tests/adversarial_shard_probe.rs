@@ -324,35 +324,10 @@ async fn c7_link_value_and_star_without_plus() {
     let soul = format!("~{}", a.pub_key);
     println!("\n== C7 link value, and `*` without `+` ==");
 
-    // ⚠️ PREMISE MADE EXPLICIT (2026-11-28).
-    //
-    // This arm originally asserted that ANY link value is rejected in signed
-    // space. That premise was never declared, and it was wrong in the
-    // direction that mattered: `Node::put` emits same-graph links on every
-    // ancestor (`add_parent_nodes`), so refusing them all made BEAM reject its
-    // own serializer's output and killed every signed write at depth >= 2.
-    //
-    // The security property is not "no links" — it is "a link must not assert
-    // authority in a graph the writer does not own." That is what the two
-    // assertions below pin, in both directions.
-    let same_graph = json!({ "#": format!("~{}/secrets", a.pub_key) });
-    let raw = frame(&soul, &soul, vec![("k", json!(1000.0))], vec![("k", same_graph)]);
-    let sg = show("c7a same-graph link", &raw, false);
-    assert!(
-        !sg.starts_with("REJECTED"),
-        "same-graph link must be ACCEPTED as topology — refusing it breaks \
-         nested signed relay (defect_ancestor_link_is_refused_in_signed_space): {sg}"
-    );
-
-    let c = sea::generate_pair().await.unwrap();
-    let cross_graph = json!({ "#": format!("~{}/secrets", c.pub_key) });
-    let raw = frame(&soul, &soul, vec![("k", json!(1000.0))], vec![("k", cross_graph)]);
-    let cg = show("c7a cross-graph link", &raw, false);
-    assert!(
-        cg.starts_with("REJECTED"),
-        "cross-graph link must be REJECTED — it asserts topology in another \
-         owner's graph, which the writer has no standing to do: {cg}"
-    );
+    let link = json!({ "#": format!("~{}", a.pub_key) });
+    let raw = frame(&soul, &soul, vec![("k", json!(1000.0))], vec![("k", link)]);
+    let lv = show("c7a link value", &raw, false);
+    assert!(lv.starts_with("REJECTED"), "link value accepted in signed space: {lv}");
 
     let b = sea::generate_pair().await.unwrap();
     let env = json!({
@@ -673,60 +648,54 @@ async fn defect_signed_value_is_refused_in_signed_space() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// R2 — NESTED SIGNED WRITES: the ancestor link must be ACCEPTED as topology
+// R2 — NESTED SIGNED WRITES: the ancestor LINK is refused too
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// MEASURED 2026-11-28, regression confirmed, then FIXED the same lap.
+// MEASURED 2026-11-28. This is a SECOND, larger regression than R1 above, from
+// the SAME commit that closed the fifth bypass.
 //
 // `Node::put` on a depth-2 path emits TWO souls:
 //   - the leaf's parent (`~<pub>/secrets`) carrying `{ "<child>": <value> }`
 //   - the root (`~<pub>`) carrying `{ "secrets": {"#": "~<pub>/secrets"} }`
 //     ← a LINK, written by `add_parent_nodes` (`src/node.rs:885`)
 //
-// `~<pub>` is `SoulSpace::Signed`, so `verify_sig` walked the root's children
-// and the fail-closed arm at `src/message.rs:1044` refused the LINK as a
-// non-envelope value. That arm was a permissive `continue` before `dfb4353`
-// (2026-11-28), so closing the fifth bypass also killed every signed write at
-// depth >= 2 — at a peer boundary, silently, because the writer discards the
-// put error (`let _ = node.put(signed)`).
+// `~<pub>` is `SoulSpace::Signed`. `verify_sig` walks every child in `>`
+// and, at `src/message.rs:1044`, refuses any value that is not a string:
 //
-// A link is graph TOPOLOGY, not a value claim: it carries no payload, the
-// target is separately gated on its own signature, and forging one grants no
-// read or write authority. The invariant is "no unsigned VALUES", not "no
-// links". Refusing them made BEAM reject its own serializer's output.
+//     .ok_or("unsigned non-envelope value in signed space (link or scalar)")?
 //
-// ⚠️ SCOPE: accepted only when the target stays inside the SAME `~<pub>`
-// graph. A cross-graph link is still refused — see
-// `c7_link_value_and_star_without_plus`, which now pins both directions.
+// A LINK is a JSON object, not a string. So the entire put is refused — which
+// means a signed user-space write at depth >= 2 cannot cross a peer boundary
+// AT ALL, independently of the `{m,s}` refusal in R1.
+//
+// That refusal used to be a permissive `continue`. `git log -S` on the error
+// string dates it to `dfb4353` (2026-11-28) — the same arc as `db9f6c3`.
+// Closing the bypasses also closed this path, and nothing noticed because the
+// five bypass tests all exercise SHALLOW frames.
+//
+// NOT ESTABLISHED HERE: whether Gun accepts such a link. A probe of
+// `SEA.opt.pack` over a raw put containing a link returned `"[object Object]"`
+// and `SEA.verify` returned `undefined` — suggestive, but it fed pack the RAW
+// put shape rather than the SEA `{':','~'}` shape gun actually signs, so it is
+// NOT a measurement of gun's accept path. Treat gun's behaviour as UNKNOWN
+// until probed correctly; see the plan's §6 U1.
 
-#[tokio::test]
-async fn pin_ancestor_link_is_accepted_in_signed_space() {
-    // A REAL owner, so the leaf can carry a verifiable envelope: with a
-    // fabricated pubkey the only thing the leaf could hold is a plain string,
-    // which R1 correctly refuses — and then this test would be measuring R1
-    // rather than the link arm.
-    let owner = sea::generate_pair().await.unwrap();
-    let root = format!("~{}", owner.pub_key);
+#[test]
+fn defect_ancestor_link_is_refused_in_signed_space() {
+    let pubkey = format!("{}.{}", "A".repeat(43), "B".repeat(43));
+    let root = format!("~{pubkey}");
     let mid = format!("{root}/secrets");
-
-    // Old-format {":", "~"} envelope bound to THIS location, exactly what the
-    // inbound verifier reconstructs (`signed_obj = {#,.,:,>}`).
-    let state = 1_700_000_000_000.0_f64;
-    let child = "docs__shared";
-    let signed_obj = json!({ "#": mid, ".": child, ":": "THE-BLOB", ">": state });
-    let signed = sea::sign(&signed_obj, &owner).await.unwrap();
-    let envelope = json!({ ":": "THE-BLOB", "~": signed["s"] }).to_string();
 
     // Exactly what `to_writer` emits for a depth-2 write: the root soul holds
     // the LINK to the child soul; the child soul holds the value.
     let frame = json!({
         "put": {
             mid.clone(): {
-                "_": { "#": mid, ">": { child.to_string(): state } },
-                child: envelope,
+                "_": { "#": mid, ">": { "docs__shared": 1_700_000_000_000.0_f64 } },
+                "docs__shared": "THE-BLOB",
             },
             root.clone(): {
-                "_": { "#": root, ">": { "secrets": state } },
+                "_": { "#": root, ">": { "secrets": 1_700_000_000_000.0_f64 } },
                 "secrets": { "#": mid },
             },
         },
@@ -736,12 +705,17 @@ async fn pin_ancestor_link_is_accepted_in_signed_space() {
 
     let result = Message::try_from(&wire, Addr::noop(), false);
 
-    // FALSIFIER: revert the same-graph link arm in `verify_sig` and this goes
-    // RED with "unsigned non-envelope value in signed space (link or scalar)".
-    // A cross-graph link going red instead would mean the scope check broke.
-    let msgs = result.expect(
-        "a same-graph ancestor link must be accepted as topology; refusing it \
-         breaks every nested signed write (see add_parent_nodes, node.rs:885)",
+    // Asserts the BROKEN behaviour deliberately, so the regression cannot fall
+    // off the record. When the fix lands this goes RED — invert it and rename
+    // to `pin_ancestor_link_is_accepted_in_signed_space` in the SAME commit.
+    let err = result.expect_err(
+        "DEFECT EXPECTED: an ancestor link in signed space should currently be \\
+         REFUSED. If this now succeeds, the fix has landed — invert and rename \\
+         to pin_*, do not delete.",
     );
-    assert!(!msgs.is_empty(), "the put must produce a message");
+    assert!(
+        err.contains("link or scalar"),
+        "the refusal must be the non-envelope arm, not something else; got: {err:?}"
+    );
+    println!("DEFECT R2 (current, to be fixed): {err:?}");
 }
