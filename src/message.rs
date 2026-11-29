@@ -1039,6 +1039,61 @@ impl Message {
                 return Err("account key does not match the graph owner");
             }
 
+            // ─── GRAPH LINKS ARE TOPOLOGY, NOT VALUE CLAIMS ─────────────
+            //
+            // `Node::put` on any path of depth >= 2 emits a LINK on every
+            // ancestor (`add_parent_nodes`, src/node.rs:885): the root soul
+            // `~<pub>` carries `{ "secrets": { "#": "~<pub>/secrets" } }`.
+            // The root is `SoulSpace::Signed`, so before this arm existed the
+            // whole put was refused by the non-envelope gate below — every
+            // signed write at depth >= 2 died at a peer boundary.
+            //
+            // A link is NOT an unauthenticated value:
+            //   • it carries no payload — only the address of a node;
+            //   • that node is separately gated when it arrives, on its own
+            //     signature, under its own soul;
+            //   • forging one grants nothing: you cannot read, write or
+            //     overwrite the target through it, because the target's own
+            //     gate still runs.
+            // The ACL invariant is "no unsigned VALUES in signed space", and
+            // a link is not a value claim. Refusing it made BEAM reject its
+            // own serializer's output (verification rule 72: builder/parser
+            // pair). Measured: `defect_ancestor_link_is_refused_in_signed_space`.
+            //
+            // ⚠️ SCOPED DELIBERATELY — a link is accepted ONLY when its target
+            // stays inside the SAME `~<pub>` graph. A cross-owner link would
+            // let a write in one graph assert topology in another, which is
+            // exactly the authority this gate exists to withhold. The target
+            // is compared on its own graph-owner key, derived through
+            // `soul_space` (never by string prefix), so `~a/../~b`-style
+            // tricks cannot smuggle a foreign owner past it.
+            if let Some(link_target) = value.get("#").and_then(|t| t.as_str()) {
+                // Malformed links (extra keys, or a `#` that is not a plain
+                // soul) are refused: gun's `link_is` requires an object whose
+                // ONLY key is `#`, so a fatter object is not a link at all.
+                let is_bare_link = value
+                    .as_object()
+                    .map(|o| o.len() == 1)
+                    .unwrap_or(false);
+                if !is_bare_link || link_target.is_empty() {
+                    return Err("malformed graph link in signed space");
+                }
+                // The link must stay within this graph owner.
+                match soul_space(link_target) {
+                    SoulSpace::Signed(target_owner) if target_owner == *owner_key => {
+                        // Same graph — topology, allowed.
+                        continue;
+                    }
+                    // Relative/absolute internal paths that resolve to the same
+                    // owner are covered above. Everything else — a foreign
+                    // owner, public space, a content address, an alias soul —
+                    // is a link the writer has no standing to assert here.
+                    _ => {
+                        return Err("cross-graph link in signed space");
+                    }
+                }
+            }
+
             // From here a value MUST be a verifiable envelope. Any shape that
             // is not one is a signed-space write we cannot authenticate.
             let text = value
