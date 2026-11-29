@@ -175,6 +175,42 @@ envelope and the certificate are simultaneously present:
   including a **public-space control** (`metadata_less_public_write_is_still_accepted`)
   so a blanket rejection cannot pass in their place.
 
+#### Security — FIXED: a frame could carry two payload fields, and the reader delivered the one the gate did not authenticate
+
+`Message::verify_sig` branches on field presence — the new-format arm needs `m`
+**and** `s`, everything else falls to the old-format arm and verifies `~` over the
+preimage built from `:`. `sea::unwrap_envelope` branched on **arm order**,
+checking `m` first.
+
+So a frame carrying `{":", "~", "m"}` with **no `s`** satisfied the gate (the
+signature over `:` verified) and then unwrapped to `m`:
+
+```
+gate authenticated: {"ct":"LEGITIMATE-CIPHERTEXT", …}
+reader delivered:   {"ct":"ATTACKER-CIPHERTEXT", …}
+```
+
+Authenticating one value and delivering another is a read/write split. The
+realistic exposure is a relay serving the envelope to a reader with nothing to
+compare against; a same-location replay at the same `>` is dropped by LWW, so it
+is not a universal overwrite. Remote exploitability was not measured.
+
+**Both surfaces now refuse the ambiguity independently** — `unwrap_envelope`
+before either arm, `verify_sig` before the new-format branch — so the frame never
+enters the store and a future reader bug cannot become a data loss.
+
+Two further self-contradictions in the same helper, fixed together: a `~` with no
+payload returned **the envelope itself**, the exact outcome the helper's own doc
+comment says it exists to prevent; and a lone `:` key in ordinary user data was
+silently unwrapped to one of its own members.
+
+Why all fifteen existing adversarial shapes missed this: every one carries an
+invalid or absent signature and rejects at *verification*. **A valid signature
+over the wrong claims was never tried.** A shape census is not a semantics census.
+
+Found by a hostile review shard briefed to attack the new tests rather than
+review them. See `docs/gun-parity-divergences.md` §8.20.
+
 #### Security — FIXED: integral-state writes signed a `>` that no Gun peer could verify
 
 Gun.js rebuilds the signed preimage's `>` entry as a **JavaScript number** and

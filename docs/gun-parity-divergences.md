@@ -1264,3 +1264,61 @@ risk with peers already emitting it**.
 **Test coverage:** one unit class, one regression class, one roundtrip through the real write path,
 two adversarial cases, and an executed-Gun interop test that **asserts its own control first and
 names the fact that a control-free version of it would be worthless**.
+
+### §8.20 ⚠️ A FRAME COULD CARRY TWO PAYLOAD FIELDS — THE GATE AUTHENTICATED ONE AND THE READER DELIVERED THE OTHER — **FIXED 2026-11-29**
+
+**Found by a hostile review shard briefed to attack the new tests, then confirmed by reading both sides. It is a production defect, not a test gap.**
+
+`Message::verify_sig` selects its branch on **field presence**: the new-format arm
+requires `m` **and** `s`; anything else falls through to the old-format arm, which
+verifies `~` over the preimage built from `:`. `sea::unwrap_envelope` selected on
+**arm order**, checking `m` before `:`.
+
+A frame carrying `{":", "~", "m"}` — with **no `s`** — therefore satisfied the gate:
+the signature over `:` verified, the frame was accepted, and the reader then
+returned `m`.
+
+```
+gate authenticated: {"ct":"LEGITIMATE-CIPHERTEXT", …}
+reader delivered:   {"ct":"ATTACKER-CIPHERTEXT", …}
+```
+
+The shard measured that splice end to end in-process. The concrete exposure is a
+**relay serving the envelope to a reader with nothing to compare against** — a
+fresh subscriber, or one holding an older value. A same-location replay at the
+same `>` is dropped by LWW (`Ordering::Less`/`Equal` → Keep), so this is not a
+universal overwrite. **Remote exploitability was not measured**; the local split
+was, and it is decisive about the two surfaces disagreeing.
+
+**Why every prior adversarial pass missed it:** all fifteen enumerated shapes carry
+an **invalid or absent signature**, so they reject at *verification*. Nobody tried
+a **VALID signature over the WRONG CLAIMS**. A shape census is not a semantics
+census — the fifth firing of that lesson on this file.
+
+**Both surfaces now refuse ambiguity, independently:**
+
+| surface | change |
+|---|---|
+| `sea::unwrap_envelope` | `m` + `:` together → `Err("ambiguous envelope…")`, checked before either arm. The `:` arm now also **requires `~`**, because a lone `:` is legal user data that was being silently unwrapped to one of its own members. |
+| `Message::verify_sig` | `m` + `:` together → `Err("ambiguous envelope…")`, checked before the new-format branch, so the frame never enters the store even if a reader bug is introduced later. |
+
+**Two further self-contradictions found in the same helper and fixed:**
+- `{"~":"SIG"}` with no payload fell through to `Ok(outer)` and **returned the
+  envelope itself** — precisely the outcome the doc comment says the helper exists
+  to prevent. A signature with no payload is now `Err`.
+- A scan of the pass-through arm showed it was eager: any object with a `:`
+  key had that key's value returned instead of the object. Now gated on `~` as
+  well, with a control proving ordinary user data still flows through unchanged.
+
+**Test coverage:** three unit tests on the helper (ambiguous refused, payloadless
+envelope refused + plain-data control, colon-key data not unwrapped) and one
+adversarial ingest test with its own **accepted control**. The falsifier is
+recorded: with the gate guard removed, the test fails and the panic output prints
+the accepted value carrying **both** payloads in one field.
+
+⚠️ **FIXTURE NOTE, measured, because it cost a lap:** a depth-2 frame is refused by
+the ancestor-link arm *before* the ambiguity check is reached, so a depth-2
+fixture cannot test this arm at all. The first version of the test failed with
+`unsigned non-envelope value in signed space (link or scalar)` — a correct refusal
+for a different reason. The test now puts the child on the root soul so exactly
+one arm is under test.

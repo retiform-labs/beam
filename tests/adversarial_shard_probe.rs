@@ -799,5 +799,106 @@ fn pin_bare_ancestor_link_is_refused_in_signed_space() {
         err.contains("link or scalar"),
         "the refusal must be the non-envelope arm, not something else; got: {err:?}"
     );
-    println!("DEFECT R2 (current, to be fixed): {err:?}");
+    println!("PINNED (must stay refused): {err:?}");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// AMBIGUOUS ENVELOPE — a frame claiming TWO payload fields
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// MEASURED 2026-11-29 by a hostile review shard, then confirmed by reading.
+//
+// `Message::verify_sig` chose its branch on FIELD PRESENCE: new-format needs
+// `m` AND `s`; otherwise it falls to the old-format arm and verifies `~` over
+// the preimage built from `:`. `sea::unwrap_envelope` chose on ARM ORDER,
+// checking `m` before `:`. A frame carrying `{":", "m", "~"}` (no `s`)
+// therefore passed the gate — the signature over `:` verified — and then
+// unwrapped to the attacker's `m`.
+//
+//   gate authenticated: {.../LEGITIMATE}
+//   reader delivered:   {.../ATTACKER}
+//
+// This is the read/write split as a production hole. It is the CLASS the
+// bypass register keeps naming: a VALID signature over the WRONG CLAIMS, which
+// every shape-census test misses because all its fixtures carry invalid or
+// absent signatures and reject at *verification*.
+//
+// Both surfaces now refuse the ambiguity, independently. This test pins the
+// INGEST refusal, because that is the boundary an attacker actually crosses.
+#[tokio::test]
+async fn ambiguous_envelope_claiming_two_payloads_is_refused_at_ingest() {
+    let owner = sea::generate_pair().await.unwrap();
+
+    // ⚠️ SINGLE SOUL, DELIBERATELY. This is not laziness — a depth-2 frame is
+    // refused by the R2 ancestor-link arm BEFORE the ambiguity check is ever
+    // reached, so a depth-2 fixture cannot test this arm at all. Measured:
+    // the first version of this test failed with "unsigned non-envelope value
+    // in signed space (link or scalar)", which is a correct refusal for a
+    // different reason. Put the child on the root soul so exactly one arm is
+    // under test.
+    let root_soul = format!("~{}", owner.pub_key);
+    let child_key = "k";
+    let state = 1_700_000_000_000.0_f64;
+
+    let legit = json!({ "ct": "LEGITIMATE-CIPHERTEXT", "iv": "nonce" });
+    let signed = sea::sign_value_at(&legit, &owner, &root_soul, child_key, state)
+        .await
+        .unwrap();
+    let blob = match signed {
+        beam::Value::Text(t) => t,
+        other => panic!("sign_value_at must produce Value::Text, got {other:?}"),
+    };
+
+    // Sanity: the untouched envelope is exactly what the gate accepts. Without
+    // this the test could pass because the frame was malformed for some
+    // unrelated reason, and the splice would prove nothing.
+    let envelope: serde_json::Value = serde_json::from_str(&blob).unwrap();
+    assert!(envelope.get(":").is_some(), "old-format envelope must carry `:`");
+    assert!(envelope.get("~").is_some(), "old-format envelope must carry `~`");
+    assert!(envelope.get("m").is_none(), "old-format envelope must NOT carry `m`");
+
+    // THE SPLICE: keep `:` and `~` byte-identical, add an `m` the signature
+    // does not cover. `s` is deliberately omitted so the frame cannot take the
+    // new-format branch and be refused there instead.
+    let mut spliced = envelope.clone();
+    spliced["m"] = json!(json!({ "ct": "ATTACKER-CIPHERTEXT", "iv": "nonce" }).to_string());
+    let spliced_blob = serde_json::to_string(&spliced).unwrap();
+
+    let frame = json!({
+        "put": {
+            root_soul.clone(): {
+                "_": { "#": root_soul, ">": { child_key: state } },
+                child_key: spliced_blob,
+            },
+        },
+        "#": "amb-msg"
+    });
+    let wire = serde_json::to_string(&frame).unwrap();
+
+    let err = Message::try_from(&wire, Addr::noop(), false).expect_err(
+        "a frame carrying BOTH `m` and `:` must be REFUSED: the signature's \
+         subject is undefined, and the reader and the gate would disagree about \
+         which value was authenticated",
+    );
+    assert!(
+        err.contains("ambiguous"),
+        "the refusal must name the ambiguity, not arrive as a side effect of \
+         another arm; got: {err:?}"
+    );
+    println!("PINNED (ambiguous envelope refused): {err:?}");
+
+    // CONTROL — the same frame with `m` REMOVED must still be ACCEPTED, or a
+    // blanket rejection of anything containing `~` would satisfy the assertion
+    // above while breaking every legitimate signed write.
+    let control_frame = json!({
+        "put": {
+            root_soul.clone(): {
+                "_": { "#": root_soul, ">": { child_key: state } },
+                child_key: blob.clone(),
+            },
+        },
+        "#": "amb-ctl"
+    });
+    Message::try_from(&serde_json::to_string(&control_frame).unwrap(), Addr::noop(), false)
+        .expect("CONTROL: the unsigned-`m` frame must be accepted, or the test proves nothing");
 }

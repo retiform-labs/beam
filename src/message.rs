@@ -1193,6 +1193,29 @@ impl Message {
             // too (old-format shape, as `cert_put` already does). That is a
             // protocol change across 4 production call sites and is NOT done
             // here — this refusal stops the acceptance in the meantime.
+            // ⚠️ AMBIGUOUS ENVELOPES ARE REFUSED AT INGEST, not resolved later.
+            //
+            // A frame carrying BOTH `m` and `:` was ACCEPTED by the arm order
+            // below: `m` without `s` is not the new-format shape, so the frame
+            // fell through to the old-format arm, which verified `~` over the
+            // preimage built from `:` and returned Ok. The reader
+            // (`sea::unwrap_envelope`) preferred `m` — so the gate authenticated
+            // one value and the reader delivered the other. MEASURED as a
+            // splice: a genuine owner-signed envelope with an attacker payload
+            // added under `m` passed this boundary and unwrapped to the
+            // attacker's value.
+            //
+            // Refusing the ambiguity here means a reader bug cannot become a
+            // data loss even if one is introduced later: the frame never enters
+            // the store. Defence in depth, and the two surfaces now agree by
+            // construction that exactly one field is the payload.
+            if signature_obj.contains_key("m") && signature_obj.contains_key(":") {
+                return Err(
+                    "ambiguous envelope: signed-space value carries both `m` and `:`, \
+                     so the signature's subject is undefined",
+                );
+            }
+
             if signature_obj.contains_key("m") && signature_obj.contains_key("s") {
                 // Verify first, so a caller sending garbage gets the more
                 // specific error and existing tests that probe signature

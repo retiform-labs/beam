@@ -395,18 +395,60 @@ pub fn unwrap_envelope(text: &str) -> Result<JsonValue, SeaError> {
     let outer: JsonValue = serde_json::from_str(text)
         .map_err(|e| SeaError::Crypto(format!("bad envelope json: {}", e)))?;
 
-    if let Some(m) = outer.get("m") {
-        // New format: `m` carries the payload as JSON text.
-        let msg = m
+    // A non-object can never be an envelope — hand it straight back. Done
+    // first so the `get` calls below cannot silently read a scalar.
+    let Some(obj) = outer.as_object() else {
+        return Ok(outer);
+    };
+
+    let has_m = obj.contains_key("m");
+    let has_colon = obj.contains_key(":");
+    let has_sig = obj.contains_key("~");
+
+    // ⚠️ AMBIGUITY IS REFUSED, NOT RESOLVED BY ARM ORDER.
+    //
+    // This function previously checked `m` first and `:` only as a fallback,
+    // so `{":": legit, "m": attacker}` returned the attacker's payload. The
+    // gate does not catch that shape: it takes the new-format branch only when
+    // `m` AND `s` are both present, so this frame falls through to the
+    // old-format arm, verifies `~` over the preimage built from `:`, and
+    // ACCEPTS. Authenticating one value and delivering a different one is the
+    // whole of the read/write split; refusing the ambiguity is the only way
+    // the two surfaces can be guaranteed to agree.
+    if has_m && has_colon {
+        return Err(SeaError::Crypto(
+            "ambiguous envelope: carries both `m` and `:`, so the reader and the \
+             gate cannot agree on which value was authenticated"
+                .into(),
+        ));
+    }
+
+    // New format `{m,s}`: `m` carries the payload as JSON text.
+    if has_m {
+        let msg = obj["m"]
             .as_str()
             .ok_or_else(|| SeaError::Crypto("envelope m was not a string".into()))?;
         return serde_json::from_str(msg)
             .map_err(|e| SeaError::Crypto(format!("bad envelope m: {}", e)));
     }
 
-    if let Some(payload) = outer.get(":") {
-        // Old format: the payload is the `:` field itself.
-        return Ok(payload.clone());
+    // Old format `{: , ~}`: the payload is the `:` field. The `~` is required,
+    // because a lone `:` is ordinary user data that happens to use a legal
+    // (if unusual) JSON key — unwrapping it silently replaced the object with
+    // one of its own members.
+    if has_colon && has_sig {
+        return Ok(obj[":"].clone());
+    }
+
+    // A signature with no payload is a MALFORMED envelope, not data. Returning
+    // it unchanged is precisely the outcome this helper's doc comment says it
+    // exists to prevent: "a missed arm hands the caller an envelope instead of
+    // a payload — a silent read break with no error."
+    if has_sig {
+        return Err(SeaError::Crypto(
+            "envelope carries a signature but no payload field (neither `m` nor `:`)"
+                .into(),
+        ));
     }
 
     Ok(outer)
@@ -711,6 +753,86 @@ mod tests {
         assert!(
             unwrap_envelope(&unparseable_m).is_err(),
             "`m` that is not parseable JSON is malformed data"
+        );
+    }
+
+    /// An AMBIGUOUS envelope must be REFUSED, never resolved by arm order.
+    ///
+    /// `unwrap_envelope` checked `m` before `:`, so a frame carrying BOTH — a
+    /// legitimate `:` covered by a valid signature, plus an attacker's `m` —
+    /// returned the attacker's payload. The gate does not catch that shape: it
+    /// takes the new-format branch only when `m` AND `s` are both present, so
+    /// `{:, m, ~}` falls through to the old-format arm, verifies `~` over the
+    /// preimage built from `:`, and ACCEPTS. The reader then handed back `m`.
+    ///
+    /// One value authenticated, a different value delivered. THIS IS THE
+    /// READ/WRITE SPLIT, stated as a test: the two surfaces must agree about
+    /// which field is the payload, and the only safe way to agree is to refuse
+    /// a frame that claims two.
+    #[test]
+    fn unwrap_envelope_refuses_an_ambiguous_payload() {
+        let legit = json!({ "ct": "LEGITIMATE", "iv": "nonce" });
+        let attacker = json!({ "ct": "ATTACKER", "iv": "nonce" });
+        let ambiguous = json!({
+            ":": legit,
+            "m": attacker.to_string(),
+            "~": "SIGNATURE_OVER_THE_COLON_VALUE",
+        })
+        .to_string();
+
+        match unwrap_envelope(&ambiguous) {
+            Err(_) => {}
+            Ok(got) => panic!(
+                "an envelope carrying BOTH `:` and `m` must be REFUSED as \
+                 ambiguous; returning {got} means the reader and the gate can \
+                 disagree about which value was authenticated"
+            ),
+        }
+    }
+
+    /// An envelope with a signature but NO payload field must be `Err`, not a
+    /// silent pass-through of the envelope itself.
+    ///
+    /// The function's own doc comment names this as the failure it exists to
+    /// prevent: *"a missed arm hands the caller an envelope instead of a
+    /// payload — a silent read break with no error."* `Ok(outer)` was still
+    /// reachable for `{"~": "SIG"}`, which is exactly that outcome. Plain user
+    /// data must keep flowing; a claimed envelope with no recoverable payload
+    /// must not.
+    #[test]
+    fn unwrap_envelope_refuses_a_payloadless_envelope() {
+        let sig_only = json!({ "~": "SIGNATURE" }).to_string();
+        assert!(
+            unwrap_envelope(&sig_only).is_err(),
+            "a `~`-only object is a claimed envelope with no payload; returning \
+             it unchanged hands the caller the envelope"
+        );
+
+        // CONTROL: plain user data that merely shares a field name must still
+        // pass through. Without this, a blanket refusal of anything holding `~`
+        // would satisfy the assertion above and break legitimate reads.
+        let plain = json!({ "name": "alice", "n": 3 }).to_string();
+        assert_eq!(
+            unwrap_envelope(&plain).unwrap(),
+            json!({ "name": "alice", "n": 3 }),
+            "ordinary user data must pass through unchanged"
+        );
+    }
+
+    /// A literal `:` key in ordinary user data must NOT be silently unwrapped.
+    ///
+    /// The pass-through arm is eager: any object with a `:` field had that
+    /// field returned instead of the object. `:` is a legal (if unusual) JSON
+    /// key, so user data shaped `{"": "x"}` was silently replaced by `"x"`.
+    /// The old-format envelope is recognisable by carrying `~` as well; a lone
+    /// `:` is data.
+    #[test]
+    fn unwrap_envelope_does_not_unwrap_data_that_merely_has_a_colon_key() {
+        let data = json!({ ":": "just a value", "other": 1 }).to_string();
+        assert_eq!(
+            unwrap_envelope(&data).unwrap(),
+            json!({ ":": "just a value", "other": 1 }),
+            "an object with a `:` key but NO `~` is user data, not an envelope"
         );
     }
 

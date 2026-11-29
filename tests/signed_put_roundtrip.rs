@@ -577,8 +577,18 @@ async fn real_user_grant_frame_passes_the_inbound_gate() {
     );
 }
 
-/// THE WRITER PRODUCES A VALID DEPTH-3 LADDER — proven through the real
+/// THE WRITER PRODUCES A SIGNED ANCESTOR LADDER — proven through the real
 /// `put_signed` chain, not by hand-building envelopes.
+///
+/// ⚠️ READ THE DEPTH CAREFULLY, because an earlier version of this doc claimed
+/// "depth 3, TWO ancestor links" and the measurement disagrees. `to_writer`
+/// drops any soul whose only child is `_`, so a leaf written on `~pub/a/b`
+/// travels on ITS PARENT soul under the key `b`. Measured on this exact call
+/// chain: `node.get(~pub).get("a").get("b").put_signed(...)` emits **2 souls
+/// and 1 ancestor link** — one signed hop, not two. Reaching two ancestor hops
+/// needs `.get("a").get("b").get("c")`, and that is the separate gate test
+/// above. The claim proven HERE is the wiring: the writer signs what it emits
+/// and the boundary accepts it.
 ///
 /// The depth-3 gate test above proves the INBOUND GATE accepts a signed ladder
 /// someone constructed by hand. That is necessary and not sufficient: it says
@@ -666,14 +676,21 @@ async fn put_signed_emits_a_depth_3_ladder_the_gate_accepts() {
                 if key == "_" {
                     continue;
                 }
-                if let Some(text) = child.as_str() {
+                // A bare link can arrive as an OBJECT or as JSON TEXT in a
+                // string. Checking only the object form (the original bug)
+                // let a string-encoded `{"#": ...}` pass undetected: the
+                // `as_str` branch parsed it, found no envelope fields, and
+                // silently discarded it. Both shapes are checked now.
+                if child.get("#").is_some() {
+                    bare_links.push(format!("{soul}/{key} = {child} (object)"));
+                } else if let Some(text) = child.as_str() {
                     if let Ok(inner) = serde_json::from_str::<serde_json::Value>(text) {
                         if inner.get(":").is_some() && inner.get("~").is_some() {
                             saw_envelope = true;
+                        } else if inner.get("#").is_some() {
+                            bare_links.push(format!("{soul}/{key} = {inner} (string-encoded)"));
                         }
                     }
-                } else if child.get("#").is_some() {
-                    bare_links.push(format!("{soul}/{key} = {child}"));
                 }
             }
         }
@@ -685,6 +702,27 @@ async fn put_signed_emits_a_depth_3_ladder_the_gate_accepts() {
     assert!(
         saw_envelope,
         "the writer must emit at least one signed `{{':','~'}}` envelope; a run \
-         with none means the depth-3 chain produced no ancestor hop at all"
+         with none means the chain produced no ancestor hop at all"
+    );
+
+    // PIN THE MEASURED SHAPE. Not "the depth I assumed" — the depth this call
+    // chain actually produces. If ancestor propagation changes, this number
+    // moves and the test says so, instead of quietly accepting a shallower
+    // emission (which is exactly what a surviving mutation exposed: removing
+    // `add_parent_nodes` collapsed the frame to one soul and every assertion
+    // here still passed).
+    let total_souls: usize = frames
+        .iter()
+        .map(|w| {
+            serde_json::from_str::<serde_json::Value>(w)
+                .ok()
+                .and_then(|v| v.get("put").and_then(|p| p.as_object()).map(|o| o.len()))
+                .unwrap_or(0)
+        })
+        .sum();
+    assert_eq!(
+        total_souls, 2,
+        "this call chain must emit 2 souls (leaf on `~pub/a`, its link on `~pub`); \
+         {total_souls} means ancestor propagation changed shape"
     );
 }
