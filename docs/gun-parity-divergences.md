@@ -1,6 +1,6 @@
 # BEAM × Gun.js SEA — Divergences from Reference Behaviour
 
-**Status:** live document · authored 2026-11-27 · repo `/home/guan/src/beam` · branch `master` · **§8 re-verified against HEAD `65d5425` on 2026-11-28; §1–§7 against `a89680f`** · crate `beamdb` v0.19.2 · lib name `beam`.
+**Status:** live document · authored 2026-11-27 · repo `/home/guan/src/beam` · branch `master` · **§8 re-verified against HEAD `65d5425` on 2026-11-28; §1–§7 against `a89680f`** · crate `beamdb` v0.19.3 · lib name `beam`.
 
 ⚠️ **A commit hash in this header is a timestamp, not a fact.** §8 is the section that rots fastest, because a closure changes it and nothing announces the change. Re-read the section you are about to rely on before relying on it.
 
