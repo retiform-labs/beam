@@ -317,6 +317,50 @@ async fn c4_non_numeric_states() {
 }
 
 // ───────────────────────────────────────────────────────────────────────
+// C4b — THE PREIMAGE BYTES ARE PINNED AS A LITERAL, NOT VIA THE BUILDER.
+//
+// ⚠️ THIS TEST EXISTS BECAUSE EVERY OTHER FIXTURE IN THIS FILE IS BLIND TO F1.
+// `old_child` and the C4 rows above all obtain their signature from
+// `sea::located_preimage`. That is correct for exercising the GATE, but it
+// means mutating the builder moves the fixture and the verifier together and
+// every one of them stays GREEN — measured: reverting the canonicalisation left
+// all 18 tests in this file passing.
+//
+// The defect F1 is a theorem about BYTES: `>` must render as `1764331200000`
+// and never `1764331200000.0`, because that is what gun's `JSON.stringify` of a
+// JS number produces. A test that derives the expectation from the code under
+// test cannot state that theorem. This one hard-codes the expected string and
+// therefore fails whenever the builder's output changes, whatever the reason.
+// ───────────────────────────────────────────────────────────────────────
+#[test]
+fn c4b_integral_state_preimage_is_pinned_as_a_literal() {
+    let data = json!({ "hello": "world" });
+    // Integral: the FIRST write in a millisecond. This is the common case, not
+    // an edge case — `utils::next_state()` returns exactly this on `n == 0`.
+    let integral = sea::located_preimage("~abc.def", "k", &data, 1_764_331_200_000.0);
+    assert_eq!(
+        integral,
+        "{\"#\":\"~abc.def\",\".\":\"k\",\":\":{\"hello\":\"world\"},\">\":1764331200000}",
+        "the integral-state preimage must render `>` as gun's JS number form. A trailing \
+         `.0` (which serde_json emits for an integral f64) is a different byte string, a \
+         different SHA-256, and gun's SEA.verify rejects it with `Signature did not match.`"
+    );
+    assert!(
+        !integral.ends_with(".0}"),
+        "preimage ends in a trailing `.0` — gun never emits this, so no peer can verify it"
+    );
+
+    // Fractional must be UNCHANGED by the canonicalisation. Asserted literally
+    // so a future "simplification" that rounds states cannot pass silently.
+    let fractional = sea::located_preimage("~abc.def", "k", &data, 1_764_331_200_000.001);
+    assert_eq!(
+        fractional,
+        "{\"#\":\"~abc.def\",\".\":\"k\",\":\":{\"hello\":\"world\"},\">\":1764331200000.001}",
+        "the fractional-state preimage must be byte-identical to a JS number's string form"
+    );
+}
+
+// ───────────────────────────────────────────────────────────────────────
 // C5 — degenerate souls.
 // ───────────────────────────────────────────────────────────────────────
 #[tokio::test]
