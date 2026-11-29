@@ -1055,12 +1055,27 @@ create a divergence rather than close a shared hole. The correct move, measured:
 2. **Then binding soul/key/state is nearly free**, because that path already binds all four.
 3. **`m` must stop being object-JSON-text** if these writes are ever to be visible to Gun at all.
 
-**That is a protocol change across 4 production call sites and it is NOT done.** What IS done is
-the refusal above, which stops the acceptance in the meantime and costs nothing measurable: the
-three interop suites stayed green, because nothing legitimate was writing new-format into signed
-space — only the hole was.
-⚠️ **The upstream fix is still owed** and is named as the next step. ⚠️ **BEAM↔BEAM wire format
-changes when `sign_value` starts signing location**, so that step carries its own compat question.
+**✅ DONE 2026-11-29 — `5f9bd05` wired the write side.** All five production write sites in
+`src/sea/user.rs` (`trust` · `secret` create · `grant` recipient · `grant` owner backup · `secret`
+write) now route through `Node::put_signed_json(local, wire, pair)`, which signs
+`{#: soul, .: key, :: payload, >: state}` — the location AND the state, which is the whole point.
+
+**Proven at the WIRING layer, not by compile.** A spy storage adapter drives the REAL
+`User::grant()`, captures the REAL `Put` the router emits, serialises it with the production
+`Put::to_string`, and feeds those bytes to the production `Message::try_from`. All three grant
+frames PASS and zero bare ancestor links appear; the test also asserts at least one child is a
+`{':','~'}` envelope, so a vacuous pass cannot masquerade as success. **Falsified:** reverting the
+recipient-grant writer to `sign_value` produced the boundary's own refusal —
+`unsigned non-envelope value in signed space (link or scalar)`.
+
+**Also incidentally answered: step 3 above.** Because these five paths now emit `{':','~'}`, the
+object-`m` JSON-text leak that made BEAM's writes invisible to a real Gun peer is no longer on
+them. It remains live only on the orphaned `sign_value` path (below).
+
+⚠️ **What IS still owed, and it is narrower than this paragraph used to claim:**
+`sign_value` (`src/sea/mod.rs:460`) is now an **orphan** — zero production callers, and its
+`{m,s}` output is refused in signed space. Making it sign the location is a **BEAM↔BEAM
+wire-format change** carrying its own compat question, and it is **not on this release path**.
 Full measured record: `drawer_wing_beam_acl-parity-recon_9ff0b5e7e22cf49a4b4897a7`.
 
 **Pinned as REGRESSION GUARDS (all now RUN and PASS, none `#[ignore]`d):**
