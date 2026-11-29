@@ -175,6 +175,51 @@ envelope and the certificate are simultaneously present:
   including a **public-space control** (`metadata_less_public_write_is_still_accepted`)
   so a blanket rejection cannot pass in their place.
 
+#### Security — FIXED: integral-state writes signed a `>` that no Gun peer could verify
+
+Gun.js rebuilds the signed preimage's `>` entry as a **JavaScript number** and
+stringifies it, so an integral millisecond state renders as `1764331200000`.
+`serde_json` renders the same value as `1764331200000.0`. Different bytes, a
+different SHA-256, and Gun's `SEA.verify` throws `Signature did not match.`
+
+This was **not** an edge case. `utils::next_state()` returns the raw millisecond
+on its first call within any millisecond, so integral states are the common case
+for every write. The defect was invisible from inside BEAM because the writer and
+the verifier were canonicalised together — both spelled `.0`, so both agreed.
+
+`sea::located_preimage` is now the single byte-builder used by **both**
+`sign_value_at` and `Message::verify_sig`, and it renders `>` through the
+existing ECMA-262 `js_number_string` (already node-verified against Gun on
+eighteen boundary values). `sea::sign_bytes` is the shared signing core, so
+`SHA256(SHA256(m))` still lives in exactly one function.
+
+**The wire format is untouched** — `to_writer` continues to emit `.0`, so this
+change carries zero wire-compatibility risk; it corrects only the bytes that get
+signed and checked.
+
+Validated by executing Gun v0.2020.1241 rather than by reading it:
+
+| case | result |
+|---|---|
+| control — Gun signs, Gun verifies, integral state | **ACCEPTED** |
+| BEAM signing `">":1764331200000.0` | **REFUSED** — `Signature did not match.` |
+| BEAM signing the fractional state | **ACCEPTED** |
+
+Falsified in a worktree after the commit: reverting only the writer's
+canonicalisation turns the lib suite red on exactly the canonicalisation tests —
+**including `valid_user_signed_data`, a pre-existing golden frame of real Gun
+data that is green before and after and red only under the mutation**. That is
+the independent witness, not our own fixture.
+
+- **Regression guard worth naming:** every fixture in
+  `tests/adversarial_shard_probe.rs` obtained its signature from
+  `sea::located_preimage`, so reverting the builder moved the fixture and the
+  verifier **together** and all eighteen tests stayed green. An adversarial suite
+  that derives its expectation from the code under test cannot be adversarial
+  about that code. `c4b_integral_state_preimage_is_pinned_as_a_literal` hard-codes
+  the expected byte string and is verified red under the mutation and green at
+  HEAD.
+
 #### Security — FIXED: the new-format `{m,s}` signature never bound soul, key or state
 
 The fifth shape in the same bypass class, and the first one found by **attacking**
