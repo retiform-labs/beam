@@ -146,11 +146,11 @@ export interface InitOutput {
     readonly beam_put_num: (a: number, b: number, c: number, d: number) => void;
     readonly beam_stop: (a: number) => void;
     readonly task_worker_entry_point: (a: number, b: number) => void;
-    readonly __wasm_bindgen_func_elem_1276: (a: number, b: number, c: number, d: number) => void;
-    readonly __wasm_bindgen_func_elem_1290: (a: number, b: number, c: number, d: number) => void;
-    readonly __wasm_bindgen_func_elem_261: (a: number, b: number, c: number) => void;
-    readonly __wasm_bindgen_func_elem_261_2: (a: number, b: number, c: number) => void;
-    readonly __wasm_bindgen_func_elem_261_3: (a: number, b: number, c: number) => void;
+    readonly __wasm_bindgen_func_elem_1346: (a: number, b: number, c: number, d: number) => void;
+    readonly __wasm_bindgen_func_elem_1360: (a: number, b: number, c: number, d: number) => void;
+    readonly __wasm_bindgen_func_elem_277: (a: number, b: number, c: number) => void;
+    readonly __wasm_bindgen_func_elem_277_2: (a: number, b: number, c: number) => void;
+    readonly __wasm_bindgen_func_elem_277_3: (a: number, b: number, c: number) => void;
     readonly __wbindgen_export: (a: number, b: number) => number;
     readonly __wbindgen_export2: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_export3: (a: number) => void;

@@ -837,8 +837,10 @@ The only `Ok` consumption in the loop is `Ok(_) => continue` at `:1249`, which c
 **Status: ✅ CLOSED.** The `{m,s}` arm in `src/message.rs` now **refuses** new-format in signed
 space. `c10` and `c13` were the bypass register and now **pass and are un-ignored as regression
 guards**; `c1b` asserts the post-fix property (new-format is refused at *any* key, so the
-legitimate case cannot be less rejected than the transplant). **Only `c6` — a separate
-`#`-soul classification defect, never part of this bypass — remains `#[ignore]`d and red.**
+legitimate case cannot be less rejected than the transplant). **`c6` — a separate `#`-soul
+classification defect, never part of this bypass — is also CLOSED and RUNNING: it asserts the
+post-fix property and passes, with zero `#[ignore]`s remaining in
+`tests/adversarial_shard_probe.rs`.**
 **`wire_live` 8/8, cross-impl parity 17/17 and cross-backend mesh all stay green with the
 refusal in place**, which is the measured answer to "does this break compat".
 
@@ -1206,3 +1208,59 @@ strict, documented, and pinned by a control asserting legitimate writes still la
 `invalid_content_addressed_data` is worth naming: the fixture's value says `invalid test post` while
 its key is the hash of `test post`, so **gun rejects it and BEAM now agrees**. The test's own NAME
 was right the whole time; only its assertion and its justification were wrong.
+
+---
+
+### §8.19 ✅ `>` RENDERED AS `.0` — LOCATION SIGNATURES WERE UNVERIFIABLE BY GUN — **FIXED 2026-11-29**
+
+**Status: CLOSED.** Found by a shard briefed to **attack** the location-binding change rather than
+review it — the same framing that found the fifth bypass. It is the first defect in this arc that
+**BEAM's own suite could not see**, because BEAM agreed with itself on both sides of the hash.
+
+**The defect.** `sign_value_at` (`src/sea/mod.rs`) built the signature preimage with
+`serde_json::json!({"#": soul, ".": key, ":": payload, ">": state})` where `state: f64`.
+`utils::next_state()` returns an **integral** `f64` on the first write in any millisecond
+(`clock.last = now_ms as f64`, `n = 0`), and serde_json 1.0.151 renders that as
+`1764331200000.0`. Gun's `SEA.opt.pack` (`sea.js:1507`) rebuilds `>` from
+`d['>'] || Gun.state.is(n,k)` — a JS **number** — and `JSON.stringify`s it, yielding
+`1764331200000` with **no `.0`**. Different bytes, different SHA-256, and Gun's `SEA.verify`
+throws `Signature did not match.`
+
+**Bounded to one class, measured on both sides.** Fractional states agree exactly
+(`…000.001`, `…000.5`), negatives agree, and the wire format is untouched. The divergence is
+integral ms-epochs only — which is, however, **exactly what a first write produces**, i.e. the
+common case.
+
+**Measured, executing Gun v0.2020.1241 with a passing control:**
+```
+CONTROL (Gun signs, Gun verifies, integral)   -> ACCEPTED
+BEAM integral   (signed ">":1764331200000.0)  -> REFUSED  (Signature did not match)
+BEAM fractional (signed ">":1764331200000.001)-> ACCEPTED
+```
+⚠️ **Two earlier probes of this produced all-refused tables and were VOID** — both passed the state
+into `SEA.opt.pack`'s **fifth** parameter, which is the SOUL default, silently producing `m` with
+`"#":<state>`. `pack(d, cb, k, n)` takes four. **The failing control is what caught it both times;
+an all-refused table with no passing control is not a result.**
+
+**Why the suite was blind.** Writer and verifier were canonicalised *together*, so BEAM verified
+its own `.0` spelling perfectly. This is the "green on both sides of an undefined contract" shape.
+A pre-existing golden frame from a real Gun peer (`valid_user_signed_data`, `>` = `1653463165115`
+with no `.0`) is the only in-tree witness, and it only turns red when the canonicalisation is
+removed.
+
+**The fix.** One byte-builder, `sea::located_preimage`, used by the writer and the verifier:
+`>` renders through `Message::js_number_string` (ECMA-262 §7.1.12.1, already in-tree and verified
+against node on 18 boundary values). `sea::sign_bytes` hashes the preimage once, shared with
+`sign()`. `to_writer` still emits `.0` on the wire, so there is **no wire change and no interop
+risk with peers already emitting it**.
+
+**Two consequences, both deliberate:**
+1. **A signature cut over the old `.0` spelling no longer verifies.** Only affects BEAM builds
+   between `c3bb520` and `1f18367`, and BEAM is unpublished. The alternative — accepting both
+   spellings — would have widened the accepted-preimage set to keep a defect alive.
+2. **BEAM's verifier is now STRICTER than Gun** on a non-numeric `>`: it fails closed, where
+   Gun's `d['>'] || Gun.state.is(n,k)` uses any truthy value. A deliberate divergence.
+
+**Test coverage:** one unit class, one regression class, one roundtrip through the real write path,
+two adversarial cases, and an executed-Gun interop test that **asserts its own control first and
+names the fact that a control-free version of it would be worthless**.
