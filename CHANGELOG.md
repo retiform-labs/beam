@@ -488,6 +488,15 @@ persist the leaf's own record, as `put` does.
   `on()` — the subscription path, not `map()`. The value really was reachable
   through one and absent through the other, and only one of them was tested.
 
+#### Fixed — stale install instructions in the README (both registries)
+
+The README ships inside the crate and inside the npm tarball, so these were
+registry-visible defects: dependency examples pinned `0.18`/`0.16` instead of the
+line being released, the WASM binary was described as `~419KB` when the shipped
+artifact is 729KB, and the install note called the npm package `beamdb` when the
+live name is `@retiform/beamdb`. Added the `npm install` line the JavaScript API
+section had always lacked.
+
 #### Fixed — four dependency warnings in the published lockfile
 
 `cargo package` warns about yanked crates in `Cargo.lock`, and `Cargo.lock`
