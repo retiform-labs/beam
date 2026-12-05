@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.19.4] - 2026-12-05
 
 ### Changed
 - `homepage` now points at https://retiform.dev instead of the GitHub repository, so the npm page links to our own site.
