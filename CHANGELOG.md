@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed
+- `homepage` now points at https://retiform.dev instead of the GitHub repository, so the npm page links to our own site.
+
 ## [0.19.3] — 2026-11-29 — SEA Signed-Space Hardening
 
 Security release. A signed-space verification review closed a series of
